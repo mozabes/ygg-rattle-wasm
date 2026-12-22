@@ -9,7 +9,7 @@
 import { Emitter, further, type Address, type Value } from "./emit.ts";
 import { TABLE, type Linker } from "./link.ts";
 import type { Fn, Node, Place, Ty } from "./mir.ts";
-import { unsupported, type Concrete, type Env } from "./types.ts";
+import { OtherTable, unsupported, type Concrete, type Env } from "./types.ts";
 import type { FunctionType, Op, ValType } from "./wasm.ts";
 
 type Number_ =
@@ -46,6 +46,12 @@ export class FunctionCompiler extends Emitter {
   /** The types of the parameters and variables, with those of the tables that are open here. */
   private types: Ty[];
   private termCount: number;
+  /** Whether this is in code for one of the witnesses that a table may hold. */
+  private opened = false;
+  /** Where a result waits while its operands are still in its place. */
+  private scratch = new Map<Concrete, Address>();
+  /** Where each `WithStorage` keeps its value. A coroutine has several copies of some. */
+  private storage = new Map<Node, Map<Concrete, Address>>();
   private homes = new Map<number, { locals: number[] } | { address: Address }>();
   private assigned = new Set<number>();
   private outPointer = -1;
@@ -267,7 +273,7 @@ export class FunctionCompiler extends Emitter {
   private callee(ref: Node) {
     if (ref.k === "Function") return { id: ref[0], args: this.known(ref[1]) };
     if (ref.k !== "Method" || ref[0].k !== "Known") return null;
-    const { id, args } = this.program.method(this.env.get(ref[0][0]), ref[2]);
+    const { id, args } = this.program.method(this.env.get(ref[0][0]), ref[1], ref[2]);
     return { id, args: [...args, ...this.known(ref[3])] };
   }
   /** Pushes a pointer to a function that is known only as this runs. */
@@ -325,7 +331,11 @@ export class FunctionCompiler extends Emitter {
         return this.assign(s[0], (to) => this.give(this.inMemory(ty, at), to), null);
       }
       case "WithStorage": {
-        this.pushAddress(this.slotFor(this.concrete(s[1])));
+        const ty = this.concrete(s[1]);
+        if (!this.storage.has(s)) this.storage.set(s, new Map());
+        const slots = this.storage.get(s)!;
+        if (!slots.has(ty)) slots.set(ty, this.slotFor(ty));
+        this.pushAddress(slots.get(ty)!);
         code.op("i64.extend_i32_u");
         this.setHome(s[0]);
         return this.body(s[2]);
@@ -382,12 +392,38 @@ export class FunctionCompiler extends Emitter {
         this.i32(this.link.witnessTable(witness));
         this.code.op("i32.eq");
         this.nested("if", false, () => {
-          inner(witness);
-          this.code.br(1);
+          if (this.fits(() => inner(witness))) this.code.br(1);
+          else this.code.op("unreachable");
         });
       }
       this.code.op("unreachable");
     });
+  }
+  /**
+   * A table says neither its trait's arguments nor, for a `dyn`, which trait it is about, so some of
+   * the witnesses can never be there. Those show when types don't match, and their code is dropped.
+   */
+  private fits(compile: () => void): boolean {
+    const { env, termCount, opened } = this;
+    const code = this.code.mark(), labels = this.labels.length, types = this.types.length;
+    this.opened = true;
+    try {
+      this.scoped(compile);
+      return true;
+    } catch (error) {
+      if (!(error instanceof OtherTable)) throw error;
+      this.code.backTo(code);
+      this.labels.length = labels;
+      this.dropLocals(types);
+      Object.assign(this, { env, termCount });
+      return false;
+    } finally {
+      this.opened = opened;
+    }
+  }
+  private dropLocals(from: number) {
+    this.types.length = from;
+    for (const local of [...this.homes.keys()]) if (local >= from) this.homes.delete(local);
   }
   /** Compiles a body that has a witness as one more generic argument, and more terms and variables. */
   private open(witness: Concrete, terms: Node[], variables: Ty[], body: Node[]) {
@@ -406,8 +442,7 @@ export class FunctionCompiler extends Emitter {
     const from = this.types.length;
     this.types.push(...variables);
     this.body(body);
-    this.types.length = from;
-    for (const local of [...this.homes.keys()]) if (local >= from) this.homes.delete(local);
+    this.dropLocals(from);
     this.env = env;
     this.termCount = termCount;
   }
@@ -420,7 +455,9 @@ export class FunctionCompiler extends Emitter {
     }
     const home = this.homeAddress(target);
     if (!mentions(uses, target)) return make(home);
-    const scratch = this.slotFor(this.typeOf(target));
+    const ty = this.typeOf(target);
+    let scratch = this.scratch.get(ty);
+    if (!scratch) this.scratch.set(ty, (scratch = this.slotFor(ty)));
     make(scratch);
     this.copy(home, scratch, this.program.layout(this.typeOf(target)).size);
   }
@@ -500,7 +537,7 @@ export class FunctionCompiler extends Emitter {
     }
     if (ref.k === "Method" && ref[0].k !== "Known" && ref[3].length) {
       return this.eachWitness(this.table(ref[0]), ref[1], (witness) => {
-        const { id, args: own } = this.program.method(witness, ref[2]);
+        const { id, args: own } = this.program.method(witness, ref[1], ref[2]);
         this.callKnown(target, id, [...own, ...this.known(ref[3])], args);
       });
     }
@@ -515,6 +552,7 @@ export class FunctionCompiler extends Emitter {
     if (flat) this.setHome(target);
   }
   private callKnown(target: number, id: string, generics: Concrete[], args: Node[]) {
+    if (this.opened) this.link.checkCall(id, generics, args.map((it) => this.value(it).ty), this.typeOf(target));
     const flat = this.program.flat(this.typeOf(target));
     if (!flat) this.pushAddress(this.homeAddress(target));
     for (const it of args) this.operand(it);
@@ -1440,11 +1478,21 @@ export class FunctionCompiler extends Emitter {
       case "WithAddr": return b.pushAll();
       case "MapPages": {
         // Pages come zeroed, and are never given back.
-        this.word(operands[0]);
-        this.i32(65535);
-        code.op("i32.add");
-        this.i32(16);
-        code.op("i32.shr_u");
+        const size = this.temp("i64");
+        // More than wasm can address is cut to what still fails.
+        a.pushAll();
+        code.constant("i64", 1n << 40n);
+        a.pushAll();
+        code.constant("i64", 1n << 40n);
+        code.op("i64.lt_u");
+        code.op("select");
+        code.set(size);
+        code.get(size);
+        code.constant("i64", 65535n);
+        code.op("i64.add");
+        code.constant("i64", 16n);
+        code.op("i64.shr_u");
+        code.op("i32.wrap_i64");
         code.memoryGrow();
         const page = this.keep("i32");
         this.i32(0);
@@ -1494,8 +1542,20 @@ export class FunctionCompiler extends Emitter {
         return code.get(old);
       }
       case "Wait":
-        // With no other thread to change the value, a wait without a limit would never end.
-        if (operands.length > 2) return;
+        // With no other thread to change the value, a wait without a limit would never end. The time
+        // that a limited one takes is a `sleep`.
+        if (operands.length > 2) {
+          this.word(operands[0]);
+          code.load("i32", 4, 0);
+          b.pushAll();
+          code.op("i32.eq");
+          return this.if(() => {
+            values.slice(2).forEach((it) => it.pushAll());
+            code.call(this.link.import("rattle", "wait", {
+              parameters: values.slice(2).flatMap((it) => it.flat!.leaves), results: [],
+            }));
+          });
+        }
         this.word(operands[0]);
         code.load("i32", 4, 0);
         b.pushAll();
@@ -1533,7 +1593,7 @@ export class FunctionCompiler extends Emitter {
     const { code } = this;
     const { size } = this.program.layout(value.ty);
     if (!count || !size) return;
-    if (size === 1 && value.flat) {
+    if (size === 1 && value.ty.k === "scalar") {
       this.pushAddress(to);
       value.pushAll();
       this.i32(count);

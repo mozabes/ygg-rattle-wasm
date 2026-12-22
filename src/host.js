@@ -80,6 +80,10 @@ export function createHost({ write, input = new Uint8Array(), sleep = () => {}, 
       sleep(Number(view().getBigInt64(at(time), true)) * 1000 + Number(view().getBigInt64(at(time) + 8, true)) / 1e6);
       return 0n;
     },
+    // A wait for another thread, with a limit in nanoseconds. No thread will come.
+    wait(limit) {
+      sleep(Number(limit) / 1e6);
+    },
     clock_nanosleep(_clock, _flags, time) {
       return calls.nanosleep(time);
     },

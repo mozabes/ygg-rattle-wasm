@@ -7,6 +7,9 @@ import type { Declaration, Fn, Id, Item, MirFile, Node, Ty } from "./mir.ts";
 import type { ValType } from "./wasm.ts";
 
 export class Unsupported extends Error {}
+export const ENDLESS = "a type that contains itself";
+/** A table turned out to be of another trait, or of the same one with other arguments. */
+export class OtherTable extends Error {}
 export const unsupported = (what: string): never => {
   throw new Unsupported(what);
 };
@@ -157,17 +160,21 @@ export class Program {
 
   impl(witness: Concrete): any {
     const item = this.declarations.get(witness.id)?.get().item;
-    if (witness.k !== "witness" || item?.k !== "Impl") throw new Error(`${witness.key} isn't a witness`);
+    if (witness?.k !== "witness" || item?.k !== "Impl") throw new OtherTable(`${witness?.key} isn't a witness`);
     return item[0];
   }
   private implEnv(witness: Concrete) {
     return this.env(this.impl(witness).generics.terms, witness.args);
   }
   part(witness: Concrete, index: number): Concrete {
-    return this.implEnv(witness).get(this.impl(witness).parts[index]);
+    const { parts } = this.impl(witness);
+    if (index >= parts.length) throw new OtherTable(`${witness.key} has no part ${index}`);
+    return this.implEnv(witness).get(parts[index]);
   }
-  method(witness: Concrete, index: number): { id: Id; args: Concrete[] } {
-    const method = this.impl(witness).methods[index];
+  method(witness: Concrete, trait: Id, index: number): { id: Id; args: Concrete[] } {
+    const { trait: own, methods } = this.impl(witness);
+    if (own !== trait) throw new OtherTable(`${witness.key} is of another trait`);
+    const method = methods[index];
     const env = this.implEnv(witness);
     return { id: method.function, args: method.arguments.map((i: number) => env.get(i)) };
   }
@@ -197,7 +204,7 @@ export class Program {
   layout(ty: Concrete): Layout {
     const known = this.layouts.get(ty);
     if (known) return known;
-    if (known === null) unsupported("a type that contains itself");
+    if (known === null) unsupported(ENDLESS);
     this.layouts.set(ty, null);
     const made = this.lay(ty);
     this.layouts.set(ty, made);

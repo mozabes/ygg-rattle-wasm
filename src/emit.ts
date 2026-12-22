@@ -48,9 +48,11 @@ export class Emitter {
   }
   scoped<T>(inner: () => T): T {
     const from = this.taken.length;
-    const result = inner();
-    for (const [type, local] of this.taken.splice(from)) this.free[type].push(local);
-    return result;
+    try {
+      return inner();
+    } finally {
+      for (const [type, local] of this.taken.splice(from)) this.free[type].push(local);
+    }
   }
 
   if(then: () => void, otherwise?: () => void) {

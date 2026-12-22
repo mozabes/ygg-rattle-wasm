@@ -143,6 +143,14 @@ export class Code {
       for (let i = 0n; i < (type === "f32" ? 4n : 8n); i++) this.bytes.push(Number((bits >> (8n * i)) & 255n));
     }
   }
+  mark() {
+    return { bytes: this.bytes.length, later: this.later.length };
+  }
+  /** Drops what came after a mark. */
+  backTo(mark: { bytes: number; later: number }) {
+    this.bytes.length = mark.bytes;
+    this.later.length = mark.later;
+  }
   finish(): number[] {
     const out: number[] = [];
     let from = 0;

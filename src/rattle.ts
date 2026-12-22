@@ -1,7 +1,7 @@
 // Runs the Rattle compiler, and keeps the MIR of the libraries that programs use.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, renameSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { readMir, type MirFile } from "./mir.ts";
 
@@ -47,14 +47,17 @@ function mirFile(source: string, dependencies: string[], name = crateName(source
   const output = join(BUILD, `${name}-${createHash("sha256").update(resolve(source)).digest("hex").slice(0, 8)}.mir`);
   if (keep && existsSync(output) && statSync(output).mtimeMs > statSync(RATTLE).mtimeMs) return output;
   mkdirSync(BUILD, { recursive: true });
-  rattle("mir", ...LIBRARY_OPTION, "--crate-name", name, "--output", output, ...imports(dependencies), source);
+  // It gets its real name when it is whole, so that a run that is stopped leaves no broken file.
+  const partial = `${output}.${process.pid}`;
+  rattle("mir", ...LIBRARY_OPTION, "--crate-name", name, "--output", partial, ...imports(dependencies), source);
+  renameSync(partial, output);
   return output;
 }
 
 /** `src/main.rt` and `src/lib.rt` are named after the folder that they are in. */
 export function crateName(source: string): string {
   const path = resolve(source);
-  const file = basename(path, ".rt");
+  const file = basename(path).replace(/\.r[ts]$/, "");
   const own = file === "main" || file === "lib" ? basename(dirname(dirname(path))) : file;
   return own.replaceAll("-", "_");
 }

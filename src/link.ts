@@ -4,8 +4,8 @@
 import { FunctionCompiler } from "./compile.ts";
 import { Emitter } from "./emit.ts";
 import type { Fn, Id, MirFile, Node } from "./mir.ts";
-import { Program, Unsupported, unsupported, type Concrete } from "./types.ts";
-import { typeKey, writeModule, type FunctionType, type ValType, type WasmFunction } from "./wasm.ts";
+import { ENDLESS, OtherTable, Program, Unsupported, unsupported, type Concrete } from "./types.ts";
+import { Code, typeKey, writeModule, type FunctionType, type ValType, type WasmFunction } from "./wasm.ts";
 
 export type Options = {
   /** Exports every function of the last crate that isn't generic, by its path in the crate. */
@@ -31,6 +31,7 @@ export const TABLE = { size: 0, align: 8, part: (i: number) => 16 + 24 * i, cons
 /** The static that std reads a program's arguments from. A native program's runtime defines it. */
 const INPUTS = (2001).toString(16).padStart(16, "0");
 const RUNTIME = "ygg_runtime::";
+const TYPE_OVERFLOW = 3;
 const GUARD = 1024; // Nothing is at the lowest addresses, so a null pointer finds zeros.
 
 export class Linker {
@@ -112,9 +113,18 @@ export class Linker {
       try {
         return { ...new FunctionCompiler(this, fn, args).compile(), ...type, name: item.name };
       } catch (error) {
-        if (!(error instanceof Unsupported)) throw new Error(`in ${item.name}: ${(error as Error).stack}`);
+        // What is only reached with a table that doesn't fit never runs.
+        if (!(error instanceof Unsupported || error instanceof OtherTable)) throw new Error(`in ${item.name}: ${(error as Error).stack}`);
         this.missing.push({ name: item.name, needs: error.message });
-        return { ...type, name: item.name, locals: [], code: () => [0x00, 0x0b] };
+        const abort = this.import("rattle", "abort", { parameters: ["i32"], results: [] });
+        const code = new Code();
+        if (error.message === ENDLESS) {
+          code.constant("i32", BigInt(TYPE_OVERFLOW));
+          code.call(abort);
+        }
+        code.op("unreachable");
+        code.op("end");
+        return { ...type, name: item.name, locals: [], code: () => code.finish() };
       }
     });
   }
@@ -126,6 +136,15 @@ export class Linker {
     const id = this.runtimeIds.get(name);
     if (!id) throw new Error(`the runtime has no ${name}`);
     return this.function(id, []);
+  }
+
+  /** Checks that a call is one that the function takes. */
+  checkCall(id: Id, args: Concrete[], given: Concrete[], result: Concrete) {
+    const fn = this.program.functions.get(id)?.get();
+    if (!fn) return;
+    const env = this.program.env(fn.generics.terms, args);
+    const agree = fn.parameters.length === given.length && fn.parameters.every((it, i) => this.program.concrete(it, env) === given[i]);
+    if (!agree || this.program.concrete(fn.result, env) !== result) throw new OtherTable("a call with other types");
   }
 
   signature(fn: Fn, args: Concrete[]): FunctionType {
@@ -350,7 +369,7 @@ export class Linker {
         put(TABLE.constant(i), "static" in constant ? this.static(constant.static) : this.word(constant.value));
       });
       methods.forEach((_: Node, i: number) => {
-        const { id, args } = program.method(of, i);
+        const { id, args } = program.method(of, trait, i);
         // A generic method isn't in the table, since it needs more arguments.
         if (program.functions.get(id)?.get().generics.parameterCount === args.length) put(TABLE.method(i), this.functionPointer(id, args));
       });
