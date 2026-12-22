@@ -8,7 +8,7 @@
 
 import { Emitter, further, type Address, type Value } from "./emit.ts";
 import { TABLE, type Linker } from "./link.ts";
-import type { Fn, Node, Place } from "./mir.ts";
+import type { Fn, Node, Place, Ty } from "./mir.ts";
 import { unsupported, type Concrete, type Env } from "./types.ts";
 import type { FunctionType, Op, ValType } from "./wasm.ts";
 
@@ -43,7 +43,9 @@ function mentions(node: any, local: number): boolean {
 export class FunctionCompiler extends Emitter {
   fn: Fn;
   env: Env;
-  types: Concrete[];
+  /** The types of the parameters and variables, with those of the tables that are open here. */
+  private types: Ty[];
+  private termCount: number;
   private homes = new Map<number, { locals: number[] } | { address: Address }>();
   private assigned = new Set<number>();
   private outPointer = -1;
@@ -60,14 +62,14 @@ export class FunctionCompiler extends Emitter {
     super(link);
     this.fn = fn;
     this.env = link.program.env(fn.generics.terms, args);
-    this.types = [...fn.parameters, ...fn.variables].map((it) => it as any);
+    this.types = [...fn.parameters, ...fn.variables];
+    this.termCount = fn.generics.parameterCount + fn.generics.terms.length;
   }
-  concrete(ty: Node): Concrete {
-    return this.program.concrete(ty as any, this.env);
+  concrete(ty: Ty): Concrete {
+    return this.program.concrete(ty, this.env);
   }
   typeOf(local: number): Concrete {
-    const { parameters, variables } = this.fn;
-    return this.concrete(local < parameters.length ? parameters[local] : variables[local - parameters.length]);
+    return this.concrete(this.types[local]);
   }
 
   compile() {
@@ -104,6 +106,7 @@ export class FunctionCompiler extends Emitter {
       else if (s.k === "Cond") [s[1], s[2]].forEach((it) => this.findAssigned(it));
       else if (s.k === "Switch") [...s[1].map((it: any) => it.body), s[2]].forEach((it) => this.findAssigned(it));
       else if (s.k === "Block" || s.k === "Loop") this.findAssigned(s[0]);
+      else if (s.k === "WithWitness") this.findAssigned(s[4]);
     }
   }
 
@@ -327,6 +330,8 @@ export class FunctionCompiler extends Emitter {
         this.setHome(s[0]);
         return this.body(s[2]);
       }
+      case "WithWitness":
+        return this.eachWitness({ push: () => this.word(s[0]), offset: 0 }, s[1], (witness) => this.open(witness, s[2], s[3], s[4]));
       case "Cond":
         this.operand(s[0]);
         return this.nested("if", false, () => {
@@ -367,6 +372,44 @@ export class FunctionCompiler extends Emitter {
       case "Label": return;
     }
     unsupported(`the statement ${s.k}`);
+  }
+
+  /** Runs `inner` for the witness that a table holds, with a copy of it for each that there could be. */
+  private eachWitness(table: Address, trait: string, inner: (witness: Concrete) => void) {
+    this.nested("block", false, () => {
+      for (const witness of this.link.candidates(trait)) {
+        this.pushAddress(table);
+        this.i32(this.link.witnessTable(witness));
+        this.code.op("i32.eq");
+        this.nested("if", false, () => {
+          inner(witness);
+          this.code.br(1);
+        });
+      }
+      this.code.op("unreachable");
+    });
+  }
+  /** Compiles a body that has a witness as one more generic argument, and more terms and variables. */
+  private open(witness: Concrete, terms: Node[], variables: Ty[], body: Node[]) {
+    const { env, termCount } = this;
+    const known = new Map<number, Concrete>();
+    this.env = {
+      get: (index) => {
+        if (index < termCount) return env.get(index);
+        if (index === termCount) return witness;
+        let term = known.get(index);
+        if (!term) known.set(index, (term = this.program.term(terms[index - termCount - 1], this.env)));
+        return term;
+      },
+    };
+    this.termCount = termCount + 1 + terms.length;
+    const from = this.types.length;
+    this.types.push(...variables);
+    this.body(body);
+    this.types.length = from;
+    for (const local of [...this.homes.keys()]) if (local >= from) this.homes.delete(local);
+    this.env = env;
+    this.termCount = termCount;
   }
 
   /** Runs `make`, which either pushes the value or writes it to the address that it is given. */
@@ -455,16 +498,27 @@ export class FunctionCompiler extends Emitter {
       this.link.callForeign(this, this.fn, () => args.forEach((it) => this.operand(it)));
       return this.setHome(target);
     }
+    if (ref.k === "Method" && ref[0].k !== "Known" && ref[3].length) {
+      return this.eachWitness(this.table(ref[0]), ref[1], (witness) => {
+        const { id, args: own } = this.program.method(witness, ref[2]);
+        this.callKnown(target, id, [...own, ...this.known(ref[3])], args);
+      });
+    }
+    if (callee) return this.callKnown(target, callee.id, callee.args, args);
     const result = this.typeOf(target);
     const flat = this.program.flat(result);
     if (!flat) this.pushAddress(this.homeAddress(target));
     for (const it of args) this.operand(it);
-    if (callee) code.call(this.link.function(callee.id, callee.args));
-    else {
-      this.pushCallee(ref);
-      code.op("i32.wrap_i64");
-      code.callIndirect(this.link.typeIndex(this.link.typeOfCall(args.map((it) => this.value(it).ty), result)));
-    }
+    this.pushCallee(ref);
+    code.op("i32.wrap_i64");
+    code.callIndirect(this.link.typeIndex(this.link.typeOfCall(args.map((it) => this.value(it).ty), result)));
+    if (flat) this.setHome(target);
+  }
+  private callKnown(target: number, id: string, generics: Concrete[], args: Node[]) {
+    const flat = this.program.flat(this.typeOf(target));
+    if (!flat) this.pushAddress(this.homeAddress(target));
+    for (const it of args) this.operand(it);
+    this.code.call(this.link.function(id, generics));
     if (flat) this.setHome(target);
   }
 
@@ -532,6 +586,15 @@ export class FunctionCompiler extends Emitter {
       case "ChooseBits": return this.operand(v[1]);
       case "Unary": return this.unary(v[0], this.concrete(v[1]), this.value(v[2]));
       case "Binary": return this.binary(v[0], this.concrete(v[1]), this.value(v[2]), this.value(v[3]));
+      case "MulAdd": {
+        const { val } = numberOf(this.concrete(v[1]));
+        for (const it of [v[2], v[3], v[4]]) {
+          this.operand(it);
+          code.op(val === "f32" ? "i32.reinterpret_f32" : "i64.reinterpret_f64");
+        }
+        this.runtime(val === "f32" ? "fused::mul_add_32" : "fused::mul_add");
+        return code.op(val === "f32" ? "f32.reinterpret_i32" : "f64.reinterpret_i64");
+      }
       case "Cast": case "TruncatingCast": case "SaturatingCast": case "RoundingCast": {
         const [from, into, value] = v.k === "RoundingCast" ? [v[1], v[2], v[3]] : [v[0], v[1], v[2]];
         return this.cast(v.k, this.concrete(from), this.concrete(into), this.value(value));
@@ -638,18 +701,22 @@ export class FunctionCompiler extends Emitter {
     }
     if (from.kind === "int" && to.kind === "float") {
       value.pushAll();
-      if (from.width === 128) return unsupported("a float from a 128-bit integer");
+      if (from.width === 128) return this.floatFromWide(to.val, from.signed, value);
       return code.op(`${to.val}.convert_${from.val}_${from.signed ? "s" : "u"}` as Op);
     }
     if (from.kind === "float" && to.kind === "int") {
-      if (to.width === 128) return unsupported("a 128-bit integer from a float");
       value.pushAll();
+      if (to.width === 128) {
+        if (from.val === "f32") code.op("f64.promote_f32");
+        code.op("i64.reinterpret_f64");
+        return this.runtime(to.signed ? "signed_from_float" : "from_float");
+      }
       code.truncSat(to.val, from.val, to.signed);
       if (how === "SaturatingCast" && to.width < 32) this.clampSmall(to);
       return;
     }
     if (from.kind !== "int" || to.kind !== "int") return;
-    if (how === "SaturatingCast") return unsupported("a saturating cast between integers");
+    if (how === "SaturatingCast") return this.clamp(from, to, value);
     if (from.width === 128) {
       value.push(0);
       if (to.width === 128) return value.push(1);
@@ -669,6 +736,58 @@ export class FunctionCompiler extends Emitter {
         code.op("i64.shr_s");
       } else code.constant("i64", 0n);
     }
+  }
+  /** Takes a 128-bit integer's halves. */
+  private floatFromWide(val: "f32" | "f64", signed: boolean, value: Value) {
+    const { code } = this;
+    this.runtime(signed ? "signed_float_parts" : "float_parts");
+    const by = this.keep("i64"), top = this.keep("i64");
+    // Only the top 64 bits count, with one more for whether any was dropped. The rest is the exponent.
+    code.get(top);
+    if (val === "f64") {
+      code.op("f64.convert_i64_u");
+      code.op("i64.reinterpret_f64");
+      code.get(by);
+      code.constant("i64", 52n);
+      code.op("i64.shl");
+      code.op("i64.add");
+      code.op("f64.reinterpret_i64");
+    } else {
+      code.op("f32.convert_i64_u");
+      code.op("i32.reinterpret_f32");
+      code.get(by);
+      code.op("i32.wrap_i64");
+      this.i32(23);
+      code.op("i32.shl");
+      code.op("i32.add");
+      code.op("f32.reinterpret_i32");
+    }
+    if (!signed) return;
+    value.push(1);
+    if (val === "f32") code.op("f32.convert_i64_s");
+    else code.op("f64.convert_i64_s");
+    code.op(`${val}.copysign` as Op);
+  }
+  /** A saturating cast between integers. */
+  private clamp(from: { width: number; signed: boolean; val: "i32" | "i64" }, to: { width: number; signed: boolean; val: "i32" | "i64" }, value: Value) {
+    const { code } = this;
+    if (from.width === 128 || to.width === 128) return unsupported("a saturating cast of a 128-bit integer");
+    const least = to.signed ? -(1n << BigInt(to.width - 1)) : 0n;
+    const most = to.signed ? (1n << BigInt(to.width - 1)) - 1n : (1n << BigInt(to.width)) - 1n;
+    value.pushAll();
+    if (from.val === "i32") code.op(from.signed ? "i64.extend_i32_s" : "i64.extend_i32_u");
+    const stop = (limit: bigint, test: "gt" | "lt") => {
+      const it = this.keep("i64");
+      code.get(it);
+      code.constant("i64", limit);
+      code.get(it);
+      code.constant("i64", limit);
+      code.op(`i64.${test}_${from.signed ? "s" : "u"}` as Op);
+      code.op("select");
+    };
+    if (from.signed) stop(least, "gt");
+    if (!from.signed || most < 1n << 63n) stop(most, "lt");
+    if (to.val === "i32") code.op("i32.wrap_i64");
   }
   /** Takes an i32, and stops it at the ends of a smaller type. */
   private clampSmall(type: { width: number; signed: boolean }) {
@@ -731,8 +850,17 @@ export class FunctionCompiler extends Emitter {
         code.constant(val, 0n);
         code.op(`${val}.lt_s` as Op);
         code.op("select");
-        if (op[0] === "Saturating") return unsupported("a saturating abs");
-        return this.wrap(type);
+        this.wrap(type);
+        if (op[0] === "Saturating") {
+          // Only the least number's is still below zero, and flipping that gives the most.
+          const it = this.keep(val);
+          code.get(it);
+          code.get(it);
+          code.constant(val, BigInt((val === "i32" ? 32 : 64) - 1));
+          code.op(`${val}.shr_s`);
+          code.op(`${val}.xor`);
+        }
+        return;
       case "LeadingZeros": case "TrailingZeros": case "CountOnes": {
         a.pushAll();
         const mask = (1n << BigInt(width)) - 1n;
@@ -972,18 +1100,22 @@ export class FunctionCompiler extends Emitter {
   private saturating(op: string, type: { width: number; signed: boolean; val: "i32" | "i64" }, a: Value, b: Value) {
     const { code } = this;
     const { width, signed, val } = type;
-    if (op !== "Add" && op !== "Sub") return unsupported(`a saturating ${op}`);
+    if (op !== "Add" && op !== "Sub" && op !== "Mul") return unsupported(`a saturating ${op}`);
     this.overflowing(op, type, a, b, null);
     const overflowed = this.keep("i32"), result = this.keep(val);
     const most = signed ? (1n << BigInt(width - 1)) - 1n : (1n << BigInt(width)) - 1n;
     if (signed) {
-      // It overflows toward the first number's own sign.
+      // It overflows toward the first number's own sign, or for a product toward the sign of both.
       a.pushAll();
+      if (op === "Mul") {
+        b.pushAll();
+        code.op(`${val}.xor`);
+      }
       code.constant(val, BigInt((val === "i32" ? 32 : 64) - 1));
       code.op(`${val}.shr_s`);
       code.constant(val, most);
       code.op(`${val}.xor`);
-    } else code.constant(val, op === "Add" ? most : 0n);
+    } else code.constant(val, op === "Sub" ? 0n : most);
     code.get(result);
     code.get(overflowed);
     code.op("select");
@@ -1109,7 +1241,25 @@ export class FunctionCompiler extends Emitter {
       x.push(0); y.push(0); code.op("i64.lt_u");
       code.op("i32.and"); code.op("i32.or");
     };
-    if (op[0] === "Saturating") return unsupported("saturating 128-bit arithmetic");
+    if (op[0] === "Saturating") {
+      this.wide(`Overflowing${op.k}`, [a, b]);
+      const overflowed = this.keep("i32"), high = this.keep("i64"), low = this.keep("i64");
+      // Its sign as all zeros or all ones, as in `saturating`.
+      const toward = this.temp("i64");
+      a.push(1);
+      if (op.k === "Mul") { b.push(1); code.op("i64.xor"); }
+      code.constant("i64", 63n);
+      code.op("i64.shr_s");
+      code.set(toward);
+      for (const [half, most] of [[low, -1n], [high, (1n << 63n) - 1n]] as const) {
+        if (signed) { code.get(toward); code.constant("i64", most); code.op("i64.xor"); }
+        else code.constant("i64", op.k === "Sub" ? 0n : -1n);
+        code.get(half);
+        code.get(overflowed);
+        code.op("select");
+      }
+      return;
+    }
     switch (op.k) {
       case "BitAnd": half(0, "and"); return half(1, "and");
       case "BitOr": half(0, "or"); return half(1, "or");
@@ -1310,7 +1460,7 @@ export class FunctionCompiler extends Emitter {
       case "UnmapPages": return;
       // A remap may always be refused, and so may a new thread.
       case "RemapPages": return code.constant("i64", 0n);
-      case "Spawn": return this.i32(0);
+      case "Spawn": return code.call(this.link.import("rattle", "spawn", { parameters: [], results: ["i32"] }));
       // There is one thread, so an atomic access is a plain one.
       case "AtomicLoad": return this.load(ty, access(ty));
       case "AtomicStore": return this.put(b, access(b.ty));

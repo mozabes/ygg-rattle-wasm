@@ -13,7 +13,9 @@ export const unsupported = (what: string): never => {
 
 /** A type, a const argument or a witness. Two that are equal are the same object. */
 export type Concrete = {
+  /** Different for each type. It names the parts by their own keys' numbers, so it stays short. */
   key: string;
+  number: number;
   k: "scalar" | "array" | "simd" | "uninit" | "named" | "const" | "witness";
   /** A scalar's MIR name, such as `U32`. */
   scalar: string;
@@ -85,8 +87,7 @@ export class Program {
   private make(key: string, k: Concrete["k"], parts: Partial<Concrete>): Concrete {
     let made = this.interned.get(key);
     if (!made) {
-      if (key.length > 100_000) unsupported("a type this deep");
-      made = { key, k, scalar: "", of: null, count: 0, id: "", args: [], value: 0n, ...parts };
+      made = { key, number: this.interned.size, k, scalar: "", of: null, count: 0, id: "", args: [], value: 0n, ...parts };
       this.interned.set(key, made);
     }
     return made;
@@ -95,19 +96,19 @@ export class Program {
     return this.make(scalar, "scalar", { scalar });
   }
   array(of: Concrete, count: number) {
-    return this.make(`[${of.key};${count}]`, "array", { of, count });
+    return this.make(`[${of.number};${count}]`, "array", { of, count });
   }
   simd(of: Concrete, count: number) {
-    return this.make(`<${of.key};${count}>`, "simd", { of, count });
+    return this.make(`<${of.number};${count}>`, "simd", { of, count });
   }
   uninit(of: Concrete) {
-    return this.make(`?${of.key}`, "uninit", { of });
+    return this.make(`?${of.number}`, "uninit", { of });
   }
   named(id: Id, args: Concrete[]) {
-    return this.make(`${id}(${args.map((a) => a.key).join()})`, "named", { id, args });
+    return this.make(`${id}(${args.map((a) => a.number).join()})`, "named", { id, args });
   }
   witness(id: Id, args: Concrete[]) {
-    return this.make(`!${id}(${args.map((a) => a.key).join()})`, "witness", { id, args });
+    return this.make(`!${id}(${args.map((a) => a.number).join()})`, "witness", { id, args });
   }
   constant(value: bigint) {
     return this.make(`#${value}`, "const", { value });
@@ -131,7 +132,7 @@ export class Program {
     };
     return env;
   }
-  private term(term: Node, env: Env): Concrete {
+  term(term: Node, env: Env): Concrete {
     const all = (indices: number[]) => indices.map((i) => env.get(i));
     switch (term.k) {
       case "Type": return this.concrete(term[0], env);

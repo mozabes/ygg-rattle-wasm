@@ -28,6 +28,9 @@ type Header = { symbol: string; isExport: boolean };
 /** Where a table of methods has its parts. Every slot is a word. */
 export const TABLE = { size: 0, align: 8, part: (i: number) => 16 + 24 * i, constant: (i: number) => 24 + 24 * i, method: (i: number) => 32 + 24 * i };
 
+/** The static that std reads a program's arguments from. A native program's runtime defines it. */
+const INPUTS = (2001).toString(16).padStart(16, "0");
+const RUNTIME = "ygg_runtime::";
 const GUARD = 1024; // Nothing is at the lowest addresses, so a null pointer finds zeros.
 
 export class Linker {
@@ -49,12 +52,19 @@ export class Linker {
   private runtimeIds = new Map<string, Id>();
   stackTop: number;
 
-  constructor(crates: MirFile[], options: Options) {
-    this.program = new Program(crates);
+  /** Tables that an earlier try found, by trait. */
+  private expected: Map<Id, Set<Concrete>>;
+  /** For each trait whose tables some code tells apart, how many it knew of. */
+  private asked = new Map<Id, number>();
+  private byTrait = new Map<Id, Set<Concrete>>();
+
+  constructor(crates: MirFile[], options: Options, program: Program, expected: Map<Id, Set<Concrete>>) {
+    this.program = program;
+    this.expected = expected;
     this.stackTop = GUARD + (options.stackSize ?? 1 << 20);
     this.dataEnd = this.stackTop;
     for (const crate of crates) {
-      for (const f of crate.functions) if (f.name.startsWith("wide::")) this.runtimeIds.set(f.name.slice(6), f.id);
+      for (const f of crate.functions) if (f.name.startsWith(RUNTIME)) this.runtimeIds.set(f.name.slice(RUNTIME.length), f.id);
       if (crate.foreign.length) this.readHeaders(crate);
     }
   }
@@ -92,7 +102,7 @@ export class Linker {
   }
 
   private instance(id: Id, args: Concrete[]): Made {
-    const key = `${id}(${args.map((a) => a.key).join()})`;
+    const key = `${id}(${args.map((a) => a.number).join()})`;
     const known = this.instances.get(key);
     if (known) return known;
     const item = this.program.functions.get(id) ?? unsupported(`a function that isn't in the MIR (${id})`);
@@ -240,6 +250,10 @@ export class Linker {
   static(id: Id): number {
     let at = this.statics.get(id);
     if (at !== undefined) return at;
+    if (id === INPUTS) {
+      this.statics.set(id, (at = this.inputs()));
+      return at;
+    }
     const item = this.program.declarations.get(id)?.get().item ?? unsupported(`a static that isn't in the MIR (${id})`);
     const own = item[0];
     const env = this.program.env(own.terms, []);
@@ -248,6 +262,14 @@ export class Linker {
     at = this.allocate(size, align);
     this.statics.set(id, at);
     if (item.k === "Static") this.jobs.push(() => this.fill(at!, size, (to) => this.writeConstant(own.initial, env, to, 0)));
+    return at;
+  }
+
+  /** The arguments and environment, which are empty: where each part of them starts and ends. */
+  private inputs(): number {
+    const at = this.allocate(64, 8);
+    const list = at + 48;
+    this.fill(at, 64, (to) => [list, list, list, list, list + 8, list + 16].forEach((it, i) => to.setBigUint64(8 * i, BigInt(it), true)));
     return at;
   }
 
@@ -311,7 +333,9 @@ export class Linker {
       });
       return at;
     }
-    const { parts, constants, methods } = program.impl(of);
+    const { trait, parts, constants, methods } = program.impl(of);
+    if (!this.byTrait.has(trait)) this.byTrait.set(trait, new Set());
+    this.byTrait.get(trait)!.add(of);
     const size = 16 + 24 * Math.max(parts.length, constants.length, methods.length);
     at = this.allocate(size, 8);
     this.tables.set(of, at);
@@ -333,6 +357,21 @@ export class Linker {
     }));
     return at;
   }
+  /**
+   * Every witness that a table of this trait can hold. Code that opens a table is copied for each.
+   * One may turn up after that code is compiled, and then the program is compiled again.
+   */
+  candidates(trait: Id): Concrete[] {
+    for (const it of this.expected.get(trait) ?? []) this.witnessTable(it);
+    const all = [...(this.byTrait.get(trait) ?? [])];
+    this.asked.set(trait, Math.min(all.length, this.asked.get(trait) ?? Infinity));
+    return all;
+  }
+  /** The tables of every trait that has more than some code knew of, or `null` if none has. */
+  unexpected(): Map<Id, Set<Concrete>> | null {
+    return [...this.asked].some(([trait, count]) => (this.byTrait.get(trait)?.size ?? 0) > count) ? this.byTrait : null;
+  }
+
   /** Memory that holds one number, for a const argument that is read through a table. */
   private word(value: bigint): number {
     const at = this.allocate(8, 8);
@@ -369,5 +408,14 @@ export class Linker {
 
 /** Compiles what the last crate exports, and all that it uses in the others. */
 export function compile(crates: MirFile[], options: Options = {}): Compiled {
-  return new Linker(crates, options).finish(crates[crates.length - 1], options);
+  const program = new Program(crates);
+  let expected = new Map<Id, Set<Concrete>>();
+  for (let tries = 0; tries < 20; tries++) {
+    const linker = new Linker(crates, options, program, expected);
+    const compiled = linker.finish(crates[crates.length - 1], options);
+    const more = linker.unexpected();
+    if (!more) return compiled;
+    expected = more;
+  }
+  throw new Error("each copy of the program needs another table of methods");
 }

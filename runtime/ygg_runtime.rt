@@ -176,3 +176,167 @@ pub fn float_rem(x: u64, y: u64) -> u64 {
     a = if m < one { m } else { (m & mask) | (ea << 52u32) };
     a | sign
 }
+
+/// The top 64 bits of a number, with the lowest set if any below them is, and how far down they are.
+/// Converting those to a float rounds as converting the whole number would.
+pub fn float_parts(low: u64, high: u64) -> (u64, u64) {
+    if high == 0 { return both(low, 0); }
+    let mut by = 64u32;
+    let (mut l, mut h) = (low, high);
+    while h >> 63u32 == 0 {
+        h = (h << 1u32) | (l >> 63u32);
+        l = l << 1u32;
+        by = by.wrapping_sub(1);
+    }
+    both(if l != 0 { h | 1 } else { h }, by as u64)
+}
+
+pub fn signed_float_parts(low: u64, high: u64) -> (u64, u64) {
+    let (l, h) = negate_if(is_negative(high), low, high);
+    float_parts(l, h)
+}
+
+/// A saturating cast from an `f64`'s bits.
+pub fn from_float(x: u64) -> (u64, u64) {
+    let exponent = (x >> 52u32) & 0x7ff;
+    let m = (x & 0x000f_ffff_ffff_ffffu64) | 0x0010_0000_0000_0000u64;
+    if (exponent == 0x7ff && m != 0x0010_0000_0000_0000u64) || is_negative(x) || exponent < 1023 { return both(0, 0); }
+    if exponent >= 1151 { return both(u64::MAX, u64::MAX); }
+    if exponent < 1075 { both(m >> 1075u64.wrapping_sub(exponent), 0) }
+    else { shl(m, 0, exponent.wrapping_sub(1075) as u32) }
+}
+
+pub fn signed_from_float(x: u64) -> (u64, u64) {
+    let (low, high) = from_float(x & 0x7fff_ffff_ffff_ffffu64);
+    if is_negative(high) {
+        if is_negative(x) { both(0, 0x8000_0000_0000_0000u64) } else { both(u64::MAX, 0x7fff_ffff_ffff_ffffu64) }
+    } else { negate_if(is_negative(x), low, high) }
+}
+
+/// `a * b + c`, rounded once. The method is that of musl's `fma`: an exact product, a sum that keeps
+/// one bit for all that it drops, and one conversion.
+pub mod fused {
+    #![dialect(Rust)]
+
+    use super::mul64;
+
+    struct Parts { m: u64, e: i32, negative: bool }
+
+    const SPECIAL: i32 = 0x7ff - 0x3ff - 52 - 1;
+
+    fn parts(x: f64) -> Parts {
+        let mut bits = x.to_bits();
+        let negative = bits >> 63 == 1;
+        let mut e = ((bits >> 52) & 0x7ff) as i32;
+        if e == 0 {
+            bits = (x * 9223372036854775808.0).to_bits();
+            e = ((bits >> 52) & 0x7ff) as i32;
+            e = if e != 0 { e - 63 } else { 0x800 };
+        }
+        let m = ((bits & 0x000f_ffff_ffff_ffff) | 0x0010_0000_0000_0000) << 1;
+        Parts { m, e: e - 0x3ff - 52 - 1, negative }
+    }
+
+    fn sticky(dropped: u64) -> u64 { if dropped != 0 { 1 } else { 0 } }
+
+    fn power(e: i32) -> f64 { f64::from_bits(((e + 1023) as u64) << 52) }
+
+    fn scaled(x: f64, e: i32) -> f64 {
+        if e > 1023 { x * power(1023) * power(if e - 1023 > 1023 { 1023 } else { e - 1023 }) }
+        else if e < -1022 { x * power(-969) * power(if e + 969 < -1022 { -1022 } else { e + 969 }) }
+        else { x * power(e) }
+    }
+
+    fn signed(m: u64, negative: bool) -> f64 { if negative { -(m as f64) } else { m as f64 } }
+
+    pub fn mul_add(x: u64, y: u64, z: u64) -> u64 {
+        exact(f64::from_bits(x), f64::from_bits(y), f64::from_bits(z)).to_bits()
+    }
+
+    fn exact(x: f64, y: f64, z: f64) -> f64 {
+        let (a, b, c) = (parts(x), parts(y), parts(z));
+        if a.e >= SPECIAL || b.e >= SPECIAL { return x * y + z; }
+        if c.e >= SPECIAL { return if c.e > SPECIAL { x * y + z } else { z }; }
+
+        let (mut rlo, mut rhi) = mul64(a.m, b.m);
+        let mut e = a.e + b.e;
+        let mut d = c.e - e;
+        let (mut zlo, mut zhi) = (c.m, 0u64);
+        if d > 0 {
+            if d < 64 {
+                zlo = c.m << d;
+                zhi = c.m >> (64 - d);
+            } else {
+                zlo = 0;
+                zhi = c.m;
+                e = c.e - 64;
+                d -= 64;
+                if d == 0 {
+                } else if d < 64 {
+                    rlo = (rhi << (64 - d)) | (rlo >> d) | sticky(rlo << (64 - d));
+                    rhi = rhi >> d;
+                } else {
+                    rlo = 1;
+                    rhi = 0;
+                }
+            }
+        } else {
+            d = -d;
+            if d == 0 {
+            } else if d < 64 { zlo = (c.m >> d) | sticky(c.m << (64 - d)); }
+            else { zlo = 1; }
+        }
+
+        let mut negative = a.negative != b.negative;
+        let mut in_high = true;
+        if negative == c.negative {
+            rlo = rlo.wrapping_add(zlo);
+            rhi = rhi.wrapping_add(zhi).wrapping_add(if rlo < zlo { 1 } else { 0 });
+        } else {
+            let before = rlo;
+            rlo = rlo.wrapping_sub(zlo);
+            rhi = rhi.wrapping_sub(zhi).wrapping_sub(if before < rlo { 1 } else { 0 });
+            if rhi >> 63 == 1 {
+                rlo = 0u64.wrapping_sub(rlo);
+                rhi = 0u64.wrapping_sub(rhi).wrapping_sub(sticky(rlo));
+                negative = !negative;
+            }
+            in_high = rhi != 0;
+        }
+
+        let top;
+        if in_high {
+            e += 64;
+            d = rhi.leading_zeros() as i32 - 1;
+            top = if d == 0 { rhi | sticky(rlo) } else { (rhi << d) | (rlo >> (64 - d)) | sticky(rlo << d) };
+        } else if rlo != 0 {
+            d = rlo.leading_zeros() as i32 - 1;
+            top = if d < 0 { (rlo >> 1) | (rlo & 1) } else { rlo << d };
+        } else { return x * y + z; }
+        e -= d;
+
+        if e < -1022 - 62 {
+            // The result is subnormal, so its low bits are dropped before the one rounding.
+            let lost = -1022 - 62 - e + 10;
+            if lost > 62 { return scaled(signed(1, negative), -1074 - 2); }
+            let kept = (top >> lost) | sticky(top << (64 - lost));
+            return scaled(signed(kept, negative), e + lost);
+        }
+        scaled(signed(top, negative), e)
+    }
+
+    /// An `f64` holds the product exactly, and its sum is rounded to an odd last bit, so that rounding
+    /// again to an `f32` is right.
+    pub fn mul_add_32(x: u32, y: u32, z: u32) -> u32 {
+        let product = f32::from_bits(x) as f64 * f32::from_bits(y) as f64;
+        let c = f32::from_bits(z) as f64;
+        let sum = product + c;
+        let back = sum - product;
+        let error = (product - (sum - back)) + (c - back);
+        let mut bits = sum.to_bits();
+        if error != 0.0 && error == error && bits & 1 == 0 && sum - sum == 0.0 {
+            if (error > 0.0) == (sum > 0.0) { bits += 1; } else { bits -= 1; }
+        }
+        (f64::from_bits(bits) as f32).to_bits()
+    }
+}

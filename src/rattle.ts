@@ -1,5 +1,6 @@
 // Runs the Rattle compiler, and keeps the MIR of the libraries that programs use.
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { readMir, type MirFile } from "./mir.ts";
@@ -41,8 +42,10 @@ function libraryFile(library: string, step: Step): string {
   return path;
 }
 
-function mirFile(source: string, dependencies: string[], name = crateName(source)): string {
-  const output = join(BUILD, `${name}.mir`);
+function mirFile(source: string, dependencies: string[], name = crateName(source), keep = false): string {
+  // Two programs can have one name, so a program's file is named after its whole path.
+  const output = join(BUILD, `${name}-${createHash("sha256").update(resolve(source)).digest("hex").slice(0, 8)}.mir`);
+  if (keep && existsSync(output) && statSync(output).mtimeMs > statSync(RATTLE).mtimeMs) return output;
   mkdirSync(BUILD, { recursive: true });
   rattle("mir", ...LIBRARY_OPTION, "--crate-name", name, "--output", output, ...imports(dependencies), source);
   return output;
@@ -56,10 +59,12 @@ export function crateName(source: string): string {
   return own.replaceAll("-", "_");
 }
 
-const RUNTIME = join(import.meta.dirname, "../runtime/wide.rt");
+const RUNTIME = join(import.meta.dirname, "../runtime/ygg_runtime.rt");
 function runtimeFile(): string {
-  const path = join(BUILD, "wide.mir");
-  if (!existsSync(path) || statSync(path).mtimeMs < Math.max(statSync(RUNTIME).mtimeMs, statSync(RATTLE).mtimeMs)) mirFile(RUNTIME, ["core"]);
+  const path = join(BUILD, "ygg_runtime.mir");
+  if (!existsSync(path) || statSync(path).mtimeMs < Math.max(statSync(RUNTIME).mtimeMs, statSync(RATTLE).mtimeMs)) {
+    rattle("mir", ...LIBRARY_OPTION, "--crate-name", "ygg_runtime", "--output", path, ...imports(["core"]), RUNTIME);
+  }
   return path;
 }
 
@@ -70,11 +75,14 @@ function library(path: string): MirFile {
   return file;
 }
 
-/** The MIR of the standard library, of the compiler's runtime, and then of this file. */
-export function mirOf(source: string): MirFile[] {
+/**
+ * The MIR of the standard library, of the compiler's runtime, and then of this file. `keep` uses
+ * what an earlier run wrote for the file, so it is only for sources that never change.
+ */
+export function mirOf(source: string, name?: string, keep = false): MirFile[] {
   return [
     ...LIBRARIES.map((it) => library(libraryFile(it, "mir"))), library(runtimeFile()),
-    readMir(readFileSync(mirFile(source, LIBRARIES))),
+    readMir(readFileSync(mirFile(source, LIBRARIES, name, keep))),
   ];
 }
 

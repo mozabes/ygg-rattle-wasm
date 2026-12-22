@@ -20,9 +20,10 @@ const NO_SUCH_CALL = -38n, NOT_OPEN = -9n;
 
 /**
  * `write(fd, bytes)` gets what the program prints: 1 is its output, and 2 is for errors.
- * `input` is what it reads. `sleep(ms)` may do nothing.
+ * `input` is what it reads. `sleep(ms)` may do nothing. `onMissing(name)` hears of what fails here:
+ * a system call that isn't one of these, or `spawn` for a thread.
  */
-export function createHost({ write, input = new Uint8Array(), sleep = () => {} }) {
+export function createHost({ write, input = new Uint8Array(), sleep = () => {}, onMissing = () => {} }) {
   let memory;
   let read = 0;
   let reported = "";
@@ -87,13 +88,18 @@ export function createHost({ write, input = new Uint8Array(), sleep = () => {} }
       for (let i = 0; i < part.length; i += 65536) crypto.getRandomValues(part.subarray(i, i + 65536));
       return size;
     },
+    // There are no threads yet, and a refusal is something that a program has to expect.
+    spawn() {
+      onMissing("spawn");
+      return 0;
+    },
     getpid: () => 1n,
     gettid: () => 1n,
   };
 
   return {
     /** The import object's `rattle` module. Any other system call fails, as on a kernel without it. */
-    rattle: new Proxy(calls, { get: (own, name) => own[name] ?? (() => NO_SUCH_CALL), has: () => true }),
+    rattle: new Proxy(calls, { get: (own, name) => own[name] ?? (() => (onMissing(name), NO_SUCH_CALL)), has: () => true }),
     /** Call this with the instance's memory before running anything. */
     attach(its) {
       memory = its;
