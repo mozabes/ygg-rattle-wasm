@@ -1,0 +1,178 @@
+//! What wasm has no instruction for, on numbers split into 64-bit halves, with the low one first.
+//! The compiler calls these by name.
+
+fn both(low: u64, high: u64) -> (u64, u64) { (low, high) }
+
+/// The whole product of two `u64`s.
+pub fn mul64(a: u64, b: u64) -> (u64, u64) {
+    let mask = 0xffff_ffffu64;
+    let (a0, a1, b0, b1) = (a & mask, a >> 32u32, b & mask, b >> 32u32);
+    let low = a0.wrapping_mul(b0);
+    let middle = a1.wrapping_mul(b0).wrapping_add(low >> 32u32);
+    let other = a0.wrapping_mul(b1).wrapping_add(middle & mask);
+    let high = a1.wrapping_mul(b1).wrapping_add(middle >> 32u32).wrapping_add(other >> 32u32);
+    both((other << 32u32) | (low & mask), high)
+}
+
+pub fn mul(al: u64, ah: u64, bl: u64, bh: u64) -> (u64, u64) {
+    let (low, high) = mul64(al, bl);
+    both(low, high.wrapping_add(al.wrapping_mul(bh)).wrapping_add(ah.wrapping_mul(bl)))
+}
+
+/// Whether the product of two `u128`s is too large for one.
+pub fn mul_overflows(al: u64, ah: u64, bl: u64, bh: u64) -> bool {
+    if ah != 0 && bh != 0 { return true; }
+    let (c, d) = mul64(ah, bl);
+    let (e, f) = mul64(al, bh);
+    if d != 0 || f != 0 { return true; }
+    let (_, high) = mul64(al, bl);
+    let cross = c.wrapping_add(e);
+    let sum = cross.wrapping_add(high);
+    cross < c || sum < cross
+}
+
+pub fn shl(low: u64, high: u64, by: u32) -> (u64, u64) {
+    if by == 0 { both(low, high) }
+    else if by >= 64 { both(0, low << (by.wrapping_sub(64))) }
+    else { both(low << by, (high << by) | (low >> 64u32.wrapping_sub(by))) }
+}
+
+/// `fill` is what comes in from above: all zeros or all ones.
+pub fn shr(low: u64, high: u64, by: u32, fill: u64) -> (u64, u64) {
+    if by == 0 { both(low, high) }
+    else if by == 64 { both(high, fill) }
+    else if by > 64 {
+        let by = by.wrapping_sub(64);
+        both((high >> by) | (fill << 64u32.wrapping_sub(by)), fill)
+    }
+    else { both((low >> by) | (high << 64u32.wrapping_sub(by)), (high >> by) | (fill << 64u32.wrapping_sub(by))) }
+}
+
+fn is_less(al: u64, ah: u64, bl: u64, bh: u64) -> bool { ah < bh || (ah == bh && al < bl) }
+
+fn sub(al: u64, ah: u64, bl: u64, bh: u64) -> (u64, u64) {
+    let borrow = if al < bl { 1u64 } else { 0u64 };
+    both(al.wrapping_sub(bl), ah.wrapping_sub(bh).wrapping_sub(borrow))
+}
+
+/// The quotient and then the remainder.
+pub fn div_rem(al: u64, ah: u64, bl: u64, bh: u64) -> (u64, u64, u64, u64) {
+    if ah == 0 && bh == 0 { return (al / bl, 0, al % bl, 0); }
+    if is_less(al, ah, bl, bh) { return (0, 0, al, ah); }
+    let (mut ql, mut qh, mut rl, mut rh) = (0u64, 0u64, 0u64, 0u64);
+    let mut i = 128u32;
+    while i > 0 {
+        i = i.wrapping_sub(1);
+        let carry = rh >> 63u32;
+        let bit = if i >= 64 { (ah >> i.wrapping_sub(64)) & 1 } else { (al >> i) & 1 };
+        rh = (rh << 1u32) | (rl >> 63u32);
+        rl = (rl << 1u32) | bit;
+        qh = (qh << 1u32) | (ql >> 63u32);
+        ql = ql << 1u32;
+        if carry == 1 || !is_less(rl, rh, bl, bh) {
+            let (l, h) = sub(rl, rh, bl, bh);
+            rl = l;
+            rh = h;
+            ql = ql | 1;
+        }
+    }
+    (ql, qh, rl, rh)
+}
+
+/// The sign of comparing the bytes as `memcmp` does.
+pub fn compare(mut a: *const u8, mut b: *const u8, size: usize) -> i8 {
+    let mut left = size;
+    while left != 0 {
+        let (x, y) = unsafe { (*a, *b) };
+        if x < y { return -1; }
+        if x > y { return 1; }
+        a = a.wrapping_add(1);
+        b = b.wrapping_add(1);
+        left = left.wrapping_sub(1);
+    }
+    0
+}
+
+pub fn rotate_left(low: u64, high: u64, by: u32) -> (u64, u64) {
+    let by = by & 127;
+    let (al, ah) = shl(low, high, by);
+    let (bl, bh) = shr(low, high, 128u32.wrapping_sub(by) & 127, 0);
+    both(al | bl, ah | bh)
+}
+
+pub fn rotate_right(low: u64, high: u64, by: u32) -> (u64, u64) {
+    rotate_left(low, high, 128u32.wrapping_sub(by & 127))
+}
+
+pub fn div(al: u64, ah: u64, bl: u64, bh: u64) -> (u64, u64) {
+    let (low, high, _, _) = div_rem(al, ah, bl, bh);
+    both(low, high)
+}
+
+pub fn rem(al: u64, ah: u64, bl: u64, bh: u64) -> (u64, u64) {
+    let (_, _, low, high) = div_rem(al, ah, bl, bh);
+    both(low, high)
+}
+
+fn is_negative(high: u64) -> bool { high >> 63u32 == 1 }
+
+fn negate_if(holds: bool, low: u64, high: u64) -> (u64, u64) {
+    if holds { sub(0, 0, low, high) } else { both(low, high) }
+}
+
+pub fn signed_div(al: u64, ah: u64, bl: u64, bh: u64) -> (u64, u64) {
+    let (xl, xh) = negate_if(is_negative(ah), al, ah);
+    let (yl, yh) = negate_if(is_negative(bh), bl, bh);
+    let (low, high) = div(xl, xh, yl, yh);
+    negate_if(is_negative(ah) != is_negative(bh), low, high)
+}
+
+/// The remainder has the first number's sign.
+pub fn signed_rem(al: u64, ah: u64, bl: u64, bh: u64) -> (u64, u64) {
+    let (xl, xh) = negate_if(is_negative(ah), al, ah);
+    let (yl, yh) = negate_if(is_negative(bh), bl, bh);
+    let (low, high) = rem(xl, xh, yl, yh);
+    negate_if(is_negative(ah), low, high)
+}
+
+pub fn overflowing_mul(al: u64, ah: u64, bl: u64, bh: u64) -> (u64, u64, bool) {
+    let (low, high) = mul(al, ah, bl, bh);
+    (low, high, mul_overflows(al, ah, bl, bh))
+}
+
+pub fn signed_overflowing_mul(al: u64, ah: u64, bl: u64, bh: u64) -> (u64, u64, bool) {
+    let (low, high) = mul(al, ah, bl, bh);
+    let (xl, xh) = negate_if(is_negative(ah), al, ah);
+    let (yl, yh) = negate_if(is_negative(bh), bl, bh);
+    let (ml, mh) = mul(xl, xh, yl, yh);
+    let is_least = mh == 0x8000_0000_0000_0000u64 && ml == 0 && is_negative(ah) != is_negative(bh);
+    (low, high, mul_overflows(xl, xh, yl, yh) || (is_negative(mh) && !is_least))
+}
+
+/// `fmod`, on the bits of two `f64`s.
+pub fn float_rem(x: u64, y: u64) -> u64 {
+    let mask = 0x000f_ffff_ffff_ffffu64;
+    let one = 0x0010_0000_0000_0000u64;
+    let sign = x & 0x8000_0000_0000_0000u64;
+    let mut a = x & 0x7fff_ffff_ffff_ffffu64;
+    let b = y & 0x7fff_ffff_ffff_ffffu64;
+    if b == 0 || a >= 0x7ff0_0000_0000_0000u64 || b > 0x7ff0_0000_0000_0000u64 { return 0x7ff8_0000_0000_0000u64; }
+    if a < b { return x; }
+    let mut ea = a >> 52u32;
+    let mut eb = b >> 52u32;
+    let mut m = if ea == 0 { ea = 1; a } else { (a & mask) | one };
+    let n = if eb == 0 { eb = 1; b } else { (b & mask) | one };
+    while ea > eb {
+        if m >= n { m = m.wrapping_sub(n); }
+        m = m << 1u32;
+        ea = ea.wrapping_sub(1);
+    }
+    if m >= n { m = m.wrapping_sub(n); }
+    if m == 0 { return sign; }
+    while m < one && ea > 1 {
+        m = m << 1u32;
+        ea = ea.wrapping_sub(1);
+    }
+    a = if m < one { m } else { (m & mask) | (ea << 52u32) };
+    a | sign
+}

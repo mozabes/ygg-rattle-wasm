@@ -1,4 +1,4 @@
-// The few parts of wasm's binary format that the compiler writes.
+// The parts of wasm's binary format that the compiler writes.
 
 export type ValType = "i32" | "i64" | "f32" | "f64";
 const VAL: Record<ValType, number> = { i32: 0x7f, i64: 0x7e, f32: 0x7d, f64: 0x7c };
@@ -27,7 +27,7 @@ export function signed(n: bigint): number[] {
 
 const OPS = {
   unreachable: 0x00, block: 0x02, loop: 0x03, if: 0x04, else: 0x05, end: 0x0b, br: 0x0c, return: 0x0f, call: 0x10,
-  select: 0x1b, "local.get": 0x20, "local.set": 0x21,
+  drop: 0x1a, select: 0x1b, "local.get": 0x20, "local.set": 0x21, "local.tee": 0x22, "global.get": 0x23, "global.set": 0x24,
   "i32.eqz": 0x45, "i32.eq": 0x46, "i32.ne": 0x47, "i32.lt_s": 0x48, "i32.lt_u": 0x49, "i32.gt_s": 0x4a, "i32.gt_u": 0x4b,
   "i32.le_s": 0x4c, "i32.le_u": 0x4d, "i32.ge_s": 0x4e, "i32.ge_u": 0x4f,
   "i64.eqz": 0x50, "i64.eq": 0x51, "i64.ne": 0x52, "i64.lt_s": 0x53, "i64.lt_u": 0x54, "i64.gt_s": 0x55, "i64.gt_u": 0x56,
@@ -57,9 +57,22 @@ export type Op = keyof typeof OPS;
 
 const TRUNC_SAT = ["i32_f32_s", "i32_f32_u", "i32_f64_s", "i32_f64_u", "i64_f32_s", "i64_f32_u", "i64_f64_s", "i64_f64_u"];
 
+/** The load or store of each size, and the largest alignment that it can expect. */
+const LOADS = {
+  i32: { 1: [0x2d, 0], 2: [0x2f, 1], 4: [0x28, 2] }, i64: { 8: [0x29, 3] }, f32: { 4: [0x2a, 2] }, f64: { 8: [0x2b, 3] },
+} as Record<ValType, Record<number, [op: number, align: number]>>;
+const SIGNED_LOADS: Record<number, [op: number, align: number]> = { 1: [0x2c, 0], 2: [0x2e, 1], 4: [0x28, 2] };
+const STORES = {
+  i32: { 1: [0x3a, 0], 2: [0x3b, 1], 4: [0x36, 2] }, i64: { 8: [0x37, 3] }, f32: { 4: [0x38, 2] }, f64: { 8: [0x39, 3] },
+} as Record<ValType, Record<number, [op: number, align: number]>>;
+
+export type FunctionType = { parameters: ValType[]; results: ValType[] };
+
 /** Writes one function's instructions. */
 export class Code {
   bytes: number[] = [];
+  /** Bytes that aren't known until the whole module is. */
+  private later: { at: number; make: () => number[] }[] = [];
 
   op(name: Op) {
     this.bytes.push(OPS[name]);
@@ -71,14 +84,52 @@ export class Code {
   br(depth: number) {
     this.bytes.push(OPS.br, ...unsigned(depth));
   }
-  call(index: number) {
-    this.bytes.push(OPS.call, ...unsigned(index));
+  brTable(depths: number[], otherwise: number) {
+    this.bytes.push(0x0e, ...unsigned(depths.length));
+    for (const depth of depths) this.bytes.push(...unsigned(depth));
+    this.bytes.push(...unsigned(otherwise));
+  }
+  insertLater(make: () => number[]) {
+    this.later.push({ at: this.bytes.length, make });
+  }
+  call(index: () => number) {
+    this.insertLater(() => [OPS.call, ...unsigned(index())]);
+  }
+  callIndirect(type: number) {
+    this.bytes.push(0x11, ...unsigned(type), 0);
   }
   get(local: number) {
     this.bytes.push(OPS["local.get"], ...unsigned(local));
   }
   set(local: number) {
     this.bytes.push(OPS["local.set"], ...unsigned(local));
+  }
+  tee(local: number) {
+    this.bytes.push(OPS["local.tee"], ...unsigned(local));
+  }
+  global(what: "get" | "set", index: number) {
+    this.bytes.push(OPS[`global.${what}`], ...unsigned(index));
+  }
+  /** Takes an address, and gives a value of this many bytes there. */
+  load(type: ValType, size: number, offset: number, isSigned = false) {
+    const [op, align] = isSigned && type === "i32" ? SIGNED_LOADS[size] : LOADS[type][size];
+    this.bytes.push(op, align, ...unsigned(offset));
+  }
+  /** Takes an address and a value. */
+  store(type: ValType, size: number, offset: number) {
+    const [op, align] = STORES[type][size];
+    this.bytes.push(op, align, ...unsigned(offset));
+  }
+  memoryGrow() {
+    this.bytes.push(0x40, 0);
+  }
+  /** Takes the target, the source and the size. */
+  memoryCopy() {
+    this.bytes.push(0xfc, 10, 0, 0);
+  }
+  /** Takes the target, a byte and the size. */
+  memoryFill() {
+    this.bytes.push(0xfc, 11, 0);
   }
   truncSat(to: "i32" | "i64", from: "f32" | "f64", isSigned: boolean) {
     this.bytes.push(0xfc, TRUNC_SAT.indexOf(`${to}_${from}_${isSigned ? "s" : "u"}`));
@@ -92,41 +143,123 @@ export class Code {
       for (let i = 0n; i < (type === "f32" ? 4n : 8n); i++) this.bytes.push(Number((bits >> (8n * i)) & 255n));
     }
   }
+  finish(): number[] {
+    const out: number[] = [];
+    let from = 0;
+    for (const { at, make } of this.later) {
+      for (; from < at; from++) out.push(this.bytes[from]);
+      out.push(...make());
+    }
+    for (; from < this.bytes.length; from++) out.push(this.bytes[from]);
+    return out;
+  }
 }
 
-export type WasmFunction = {
-  name: string;
-  exported: boolean;
-  parameters: ValType[];
-  results: ValType[];
-  locals: ValType[];
-  code: number[];
+export type WasmFunction = FunctionType & { name: string; locals: ValType[]; code: number[] };
+export type Module = {
+  types: FunctionType[];
+  imports: (FunctionType & { module: string; name: string })[];
+  functions: WasmFunction[];
+  /** The functions that pointers name, from 1 on. */
+  table: number[];
+  /** Exported functions, by name. */
+  exports: [name: string, index: number][];
+  stackTop: number;
+  data: { at: number; bytes: Uint8Array }[];
+  /** Where the data ends. */
+  dataEnd: number;
 };
 
-const string = (s: string) => {
-  const bytes = [...new TextEncoder().encode(s)];
-  return [...unsigned(bytes.length), ...bytes];
-};
-const vector = (items: number[][]) => [...unsigned(items.length), ...items.flat()];
-const sized = (bytes: number[]) => [...unsigned(bytes.length), ...bytes];
-const section = (id: number, bytes: number[]) => [id, ...sized(bytes)];
+/** Bytes that grow, since a module is too long to spread into calls. */
+class Bytes {
+  data = new Uint8Array(1 << 16);
+  length = 0;
+  add(bytes: ArrayLike<number>) {
+    if (this.length + bytes.length > this.data.length) {
+      const larger = new Uint8Array(Math.max(2 * this.data.length, this.length + bytes.length));
+      larger.set(this.data.subarray(0, this.length));
+      this.data = larger;
+    }
+    this.data.set(bytes, this.length);
+    this.length += bytes.length;
+    return this;
+  }
+  text(s: string) {
+    const bytes = new TextEncoder().encode(s);
+    return this.add(unsigned(bytes.length)).add(bytes);
+  }
+  sized(inner: Bytes) {
+    return this.add(unsigned(inner.length)).add(inner.done());
+  }
+  section(id: number, write: (to: Bytes) => void) {
+    const inner = new Bytes();
+    write(inner);
+    return this.add([id]).sized(inner);
+  }
+  each<T>(items: T[], write: (item: T, index: number) => void) {
+    this.add(unsigned(items.length));
+    items.forEach(write);
+  }
+  done() {
+    return this.data.subarray(0, this.length);
+  }
+}
 
-export function writeModule(functions: WasmFunction[]): Uint8Array {
-  const types: string[] = [];
-  const typeOf = functions.map((f) => {
-    const type = JSON.stringify([0x60, ...vector(f.parameters.map((t) => [VAL[t]])), ...vector(f.results.map((t) => [VAL[t]]))]);
-    if (!types.includes(type)) types.push(type);
-    return types.indexOf(type);
+export const typeKey = (t: FunctionType) => `${t.parameters}>${t.results}`;
+const PAGE = 65536;
+
+export function writeModule(module: Module): Uint8Array {
+  const { imports, functions } = module;
+  const typeIndex = new Map(module.types.map((t, i) => [typeKey(t), i]));
+  const typeOf = (t: FunctionType) => {
+    const found = typeIndex.get(typeKey(t));
+    if (found !== undefined) return found;
+    typeIndex.set(typeKey(t), module.types.length);
+    return module.types.push({ parameters: t.parameters, results: t.results }) - 1;
+  };
+  const importTypes = imports.map(typeOf), functionTypes = functions.map(typeOf);
+
+  const out = new Bytes().add([0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0]);
+  out.section(1, (to) => to.each(module.types, (t) => {
+    to.add([0x60]);
+    for (const list of [t.parameters, t.results]) to.each(list, (it) => to.add([VAL[it]]));
+  }));
+  if (imports.length) out.section(2, (to) => to.each(imports, (it, i) => to.text(it.module).text(it.name).add([0]).add(unsigned(importTypes[i]))));
+  out.section(3, (to) => to.each(functionTypes, (it) => to.add(unsigned(it))));
+  const tableSize = unsigned(module.table.length + 1);
+  out.section(4, (to) => to.add([1, 0x70, 0]).add(tableSize));
+  out.section(5, (to) => to.add([1, 0]).add(unsigned(Math.ceil(module.dataEnd / PAGE))));
+  out.section(6, (to) => to.add([1, VAL.i32, 1, 0x41]).add(signed(BigInt(module.stackTop))).add([0x0b]));
+  out.section(7, (to) => {
+    to.add(unsigned(module.exports.length + 2));
+    to.text("memory").add([2, 0]).text("table").add([1, 0]);
+    for (const [name, index] of module.exports) to.text(name).add([0]).add(unsigned(index));
   });
-  const exports = functions.flatMap((f, i) => (f.exported ? [[...string(f.name), 0, ...unsigned(i)]] : []));
-  const bodies = functions.map((f) => sized([...vector(f.locals.map((t) => [1, VAL[t]])), ...f.code]));
-  const names = functions.map((f, i) => [...unsigned(i), ...string(f.name)]);
-  return new Uint8Array([
-    0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
-    ...section(1, vector(types.map((t) => JSON.parse(t)))),
-    ...section(3, vector(typeOf.map((i) => unsigned(i)))),
-    ...section(7, vector(exports)),
-    ...section(10, vector(bodies)),
-    ...section(0, [...string("name"), 1, ...sized(vector(names))]),
-  ]);
+  if (module.table.length) {
+    out.section(9, (to) => {
+      to.add([1, 0, 0x41, 1, 0x0b]);
+      to.each(module.table, (it) => to.add(unsigned(it)));
+    });
+  }
+  out.section(10, (to) => to.each(functions, (f) => {
+    const body = new Bytes();
+    const runs: [count: number, type: ValType][] = [];
+    for (const local of f.locals) {
+      const last = runs[runs.length - 1];
+      if (last?.[1] === local) last[0]++;
+      else runs.push([1, local]);
+    }
+    body.each(runs, ([count, type]) => body.add(unsigned(count)).add([VAL[type]]));
+    to.sized(body.add(f.code));
+  }));
+  if (module.data.length) {
+    out.section(11, (to) => to.each(module.data, (it) =>
+      to.add([0, 0x41]).add(signed(BigInt(it.at))).add([0x0b]).add(unsigned(it.bytes.length)).add(it.bytes)));
+  }
+  out.section(0, (to) => {
+    const names = new Bytes();
+    names.each([...imports, ...functions], (it, i) => names.add(unsigned(i)).text(it.name));
+    to.text("name").add([1]).sized(names);
+  });
+  return out.done().slice();
 }

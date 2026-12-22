@@ -1,7 +1,7 @@
 // Runs the Rattle compiler, and keeps the MIR of the libraries that programs use.
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { readMir, type MirFile } from "./mir.ts";
 
 const HOME = resolve(process.env.RATTLE_HOME ?? join(import.meta.dirname, "../../rattle/rattle"));
@@ -41,22 +41,46 @@ function libraryFile(library: string, step: Step): string {
   return path;
 }
 
-function mirFile(source: string, dependencies: string[]): string {
-  const name = basename(source, ".rt");
+function mirFile(source: string, dependencies: string[], name = crateName(source)): string {
   const output = join(BUILD, `${name}.mir`);
   mkdirSync(BUILD, { recursive: true });
   rattle("mir", ...LIBRARY_OPTION, "--crate-name", name, "--output", output, ...imports(dependencies), source);
   return output;
 }
 
-/** The MIR of `core` and of this file, which so far can use only `core`. */
+/** `src/main.rt` and `src/lib.rt` are named after the folder that they are in. */
+export function crateName(source: string): string {
+  const path = resolve(source);
+  const file = basename(path, ".rt");
+  const own = file === "main" || file === "lib" ? basename(dirname(dirname(path))) : file;
+  return own.replaceAll("-", "_");
+}
+
+const RUNTIME = join(import.meta.dirname, "../runtime/wide.rt");
+function runtimeFile(): string {
+  const path = join(BUILD, "wide.mir");
+  if (!existsSync(path) || statSync(path).mtimeMs < Math.max(statSync(RUNTIME).mtimeMs, statSync(RATTLE).mtimeMs)) mirFile(RUNTIME, ["core"]);
+  return path;
+}
+
+const read = new Map<string, MirFile>();
+function library(path: string): MirFile {
+  let file = read.get(path);
+  if (!file) read.set(path, (file = readMir(readFileSync(path))));
+  return file;
+}
+
+/** The MIR of the standard library, of the compiler's runtime, and then of this file. */
 export function mirOf(source: string): MirFile[] {
-  return [libraryFile("core", "mir"), mirFile(source, ["core"])].map((it) => readMir(readFileSync(it)));
+  return [
+    ...LIBRARIES.map((it) => library(libraryFile(it, "mir"))), library(runtimeFile()),
+    readMir(readFileSync(mirFile(source, LIBRARIES))),
+  ];
 }
 
 /** Runs a program in Rattle's interpreter, which stops at undefined behavior. */
 export function interpret(source: string): string {
-  const name = basename(source, ".rt");
+  const name = crateName(source);
   const outcome = join(BUILD, `${name}.outcome`);
   const files = [...LIBRARIES.map((it) => libraryFile(it, "mir")), mirFile(source, LIBRARIES)];
   const printed = execFileSync(RATTLE, ["interpret", "--crate-name", name, "--output", outcome, ...files], {
@@ -69,7 +93,7 @@ export function interpret(source: string): string {
 
 /** Builds a program for Linux with Rattle's own backend. */
 export function buildNative(source: string, output: string) {
-  const name = basename(source, ".rt");
+  const name = crateName(source);
   rattle(
     "build", "--unproved", ...LIBRARY_OPTION, "--crate-name", name, "--output", output,
     ...LIBRARIES.map((it) => [`${it}=${rootOf(it)}`, ...DEPENDENCIES[it]].join(",")),

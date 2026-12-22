@@ -1,393 +1,1642 @@
-// Compiles MIR to wasm.
+// Compiles one function's MIR, with its generic arguments filled in, to wasm.
 //
-// So far this takes functions of numbers and bools that aren't generic. Anything else is an
-// error that names the function and what it needs.
+// logic/semantics/denotation/src in the Rattle repo says what each statement means. A fault there
+// is undefined behavior, so here it can do anything.
 //
 // An integer of 32 bits or fewer is an i32, extended by its own sign. `usize` and pointers are
 // i64, since Rattle resolves their size to 64 bits before it writes MIR.
 
-import type { Fn, Id, Item, MirFile, Node, Ty } from "./mir.ts";
-import { tyName } from "./print.ts";
-import { Code, writeModule, type Op, type ValType, type WasmFunction } from "./wasm.ts";
+import { Emitter, further, type Address, type Value } from "./emit.ts";
+import { TABLE, type Linker } from "./link.ts";
+import type { Fn, Node, Place } from "./mir.ts";
+import { unsupported, type Concrete, type Env } from "./types.ts";
+import type { FunctionType, Op, ValType } from "./wasm.ts";
 
-type Int = { kind: "int"; width: number; signed: boolean; val: "i32" | "i64" };
-type Float = { kind: "float"; val: "f32" | "f64" };
-type Scalar = Int | Float | { kind: "unit"; val: null };
+type Number_ =
+  | { kind: "int"; width: number; signed: boolean; val: "i32" | "i64" }
+  | { kind: "float"; val: "f32" | "f64" };
 
-class Unsupported extends Error {}
-const unsupported = (what: string): never => {
-  throw new Unsupported(what);
-};
+const SP = 0; // The global that holds the top of the stack in memory.
 
-const int = (width: number, signed: boolean): Int => ({ kind: "int", width, signed, val: width > 32 ? "i64" : "i32" });
-
-function scalarOf(ty: Ty, terms: Node[], parameterCount: number): Scalar {
-  switch (ty.k) {
-    case "Unit": return { kind: "unit", val: null };
+function numberOf(ty: Concrete): Number_ {
+  const int = (width: number, signed: boolean): Number_ => ({ kind: "int", width, signed, val: width > 32 ? "i64" : "i32" });
+  if (ty.k !== "scalar") return unsupported(`arithmetic on ${ty.k} types`);
+  switch (ty.scalar) {
     case "Bool": return int(1, false);
     case "Usize": case "RawPointer": case "NonNull": return int(64, false);
     case "Isize": return int(64, true);
-    case "Float": case "MaybeNan": return { kind: "float", val: ty[0] === "Binary32" ? "f32" : "f64" };
-    case "Int": {
-      const width = Number(ty[0].slice(1));
-      return width > 64 ? unsupported("128-bit integers") : int(width, ty[0][0] === "I");
-    }
-    case "Term": {
-      const term = terms[ty[0] - parameterCount];
-      return term?.k === "Type" ? scalarOf(term[0], terms, parameterCount) : unsupported(`the type ${term?.k ?? tyName(ty)}`);
-    }
+    case "F32": case "F32?": return { kind: "float", val: "f32" };
+    case "F64": case "F64?": return { kind: "float", val: "f64" };
+    case "Unit": return unsupported("arithmetic on ()");
   }
-  return unsupported(`the type ${ty.k}`);
+  return int(Number(ty.scalar.slice(1)), ty.scalar[0] === "I");
 }
 
-/** Compiles every function of the last crate, with what they call in the others. */
-export function compile(crates: MirFile[]): Uint8Array {
-  const items = new Map<Id, Item<Fn>>();
-  for (const crate of crates) for (const f of crate.functions) items.set(f.id, f);
-
-  const indices = new Map<Id, number>();
-  const queue: Item<Fn>[] = [];
-  const indexOf = (id: Id): number => {
-    const known = indices.get(id);
-    if (known !== undefined) return known;
-    const item = items.get(id) ?? unsupported(`a function that isn't in the MIR (${id})`);
-    indices.set(id, queue.length);
-    return queue.push(item) - 1;
-  };
-
-  const own = crates[crates.length - 1].functions;
-  for (const f of own) indexOf(f.id);
-  const functions: WasmFunction[] = [];
-  for (let i = 0; i < queue.length; i++) {
-    const { name } = queue[i];
-    try {
-      const compiled = new FunctionCompiler(queue[i].get(), items, indexOf).compile();
-      // Drops the crate's name, so JS calls `add`, not `add::add`.
-      functions.push({ ...compiled, exported: i < own.length, name: i < own.length ? name.slice(name.indexOf("::") + 2) : name });
-    } catch (error) {
-      if (error instanceof Unsupported) throw new Error(`${name} needs ${error.message}, which isn't supported yet`);
-      throw error;
-    }
-  }
-  return writeModule(functions);
+/** Whether a local appears anywhere in this part of the MIR. */
+function mentions(node: any, local: number): boolean {
+  if (Array.isArray(node)) return node.some((it) => mentions(it, local));
+  if (!node || typeof node !== "object") return false;
+  if (node.k === "Copy") return node[0] === local;
+  return Object.values(node).some((it) => typeof it === "object" && mentions(it, local));
 }
 
-class FunctionCompiler {
+export class FunctionCompiler extends Emitter {
   fn: Fn;
-  items: Map<Id, Item<Fn>>;
-  indexOf: (id: Id) => number;
-  code = new Code();
-  types: Ty[];
-  /** Where each MIR local is. MIR lists scratch locals that a body never uses, so these are made on use. */
-  locals = new Map<number, number>();
-  extra: ValType[] = [];
-  parameterCount = 0;
-  /** The wasm labels around this point. `Exit` counts only those of blocks and loops. */
-  labels: boolean[] = [];
+  env: Env;
+  types: Concrete[];
+  private homes = new Map<number, { locals: number[] } | { address: Address }>();
+  private assigned = new Set<number>();
+  private outPointer = -1;
+  /** The wasm labels around this point. `Exit` counts only those of MIR's blocks and loops. */
+  private labels: boolean[] = [];
+  private frameSize = 0;
+  private frameAlign = 16;
+  private frame = -1;
+  private oldTop = -1;
+  /** While a vector operation runs a scalar one, the lane that vectors stand for. */
+  private lane: { index: number; count: number } | null = null;
 
-  constructor(fn: Fn, items: Map<Id, Item<Fn>>, indexOf: (id: Id) => number) {
+  constructor(link: Linker, fn: Fn, args: Concrete[]) {
+    super(link);
     this.fn = fn;
-    this.items = items;
-    this.indexOf = indexOf;
-    this.types = [...fn.parameters, ...fn.variables];
+    this.env = link.program.env(fn.generics.terms, args);
+    this.types = [...fn.parameters, ...fn.variables].map((it) => it as any);
+  }
+  concrete(ty: Node): Concrete {
+    return this.program.concrete(ty as any, this.env);
+  }
+  typeOf(local: number): Concrete {
+    const { parameters, variables } = this.fn;
+    return this.concrete(local < parameters.length ? parameters[local] : variables[local - parameters.length]);
   }
 
   compile() {
-    const { fn } = this;
-    if (fn.generics.parameterCount) unsupported("generics");
-    if (fn.entry.k !== "Start") unsupported("async");
-    const parameters: ValType[] = [];
+    const { fn, code, program } = this;
+    const result = this.concrete(fn.result);
+    this.parameterCount = this.link.signature(fn, this.args()).parameters.length;
+    let next = program.flat(result) ? 0 : (this.outPointer = 0) + 1;
+    this.findAssigned(fn.body);
+    const copied: [number, Address][] = [];
     fn.parameters.forEach((ty, i) => {
-      const { val } = this.scalar(ty);
-      if (val) this.locals.set(i, parameters.push(val) - 1);
+      const flat = program.flat(this.concrete(ty));
+      if (flat) return this.homes.set(i, { locals: flat.leaves.map(() => next++) });
+      const local = next++;
+      const address: Address = { push: () => code.get(local), offset: 0 };
+      if (this.assigned.has(i)) copied.push([i, address]);
+      else this.homes.set(i, { address });
     });
-    this.parameterCount = parameters.length;
-    const result = this.scalar(fn.result).val;
-    this.body(fn.body);
+    for (const [i, from] of copied) this.copy(this.homeAddress(i), from, program.layout(this.typeOf(i)).size);
+
+    this.body(fn.entry.k === "Start" ? fn.body : this.resumed());
     // A body always leaves by a `Return`, so this is never reached.
-    this.code.op("unreachable");
-    this.code.op("end");
-    return { parameters, results: result ? [result] : [], locals: this.extra, code: this.code.bytes };
+    code.op("unreachable");
+    code.op("end");
+    return { locals: this.extra, code: () => [...this.prologue(), ...code.finish()] };
+  }
+  private args(): Concrete[] {
+    return Array.from({ length: this.fn.generics.parameterCount }, (_, i) => this.env.get(i));
   }
 
-  scalar(ty: Ty): Scalar {
-    return scalarOf(ty, this.fn.generics.terms, this.fn.generics.parameterCount);
-  }
-  int(ty: Ty): Int {
-    const type = this.scalar(ty);
-    return type.kind === "int" ? type : unsupported(`an integer in place of ${tyName(ty)}`);
-  }
-  local(index: number): number {
-    let at = this.locals.get(index);
-    if (at === undefined) {
-      at = this.parameterCount + this.extra.push(this.scalar(this.types[index]).val!) - 1;
-      this.locals.set(index, at);
+  private findAssigned(body: Node[]) {
+    for (const s of body) {
+      if (["Assign", "Vector", "Bulk", "Call", "ReadConstant", "WithStorage"].includes(s.k)) this.assigned.add(s[0]);
+      if (s.k === "WithStorage") this.findAssigned(s[2]);
+      else if (s.k === "Cond") [s[1], s[2]].forEach((it) => this.findAssigned(it));
+      else if (s.k === "Switch") [...s[1].map((it: any) => it.body), s[2]].forEach((it) => this.findAssigned(it));
+      else if (s.k === "Block" || s.k === "Loop") this.findAssigned(s[0]);
     }
-    return at;
   }
+
+  // ---- The frame: the function's part of the stack in memory
+
+  private slot(size: number, align: number): Address {
+    if (this.frame < 0) {
+      this.frame = this.newLocal("i32");
+      this.oldTop = this.newLocal("i32");
+    }
+    const offset = Math.ceil(this.frameSize / align) * align;
+    this.frameSize = offset + size;
+    this.frameAlign = Math.max(this.frameAlign, align);
+    return { push: () => this.code.get(this.frame), offset };
+  }
+  private slotFor(ty: Concrete): Address {
+    const { size, align } = this.program.layout(ty);
+    return this.slot(size, align);
+  }
+  private prologue(): number[] {
+    if (this.frame < 0) return [];
+    const at = new Emitter(this.link);
+    at.code.global("get", SP);
+    at.code.tee(this.oldTop);
+    at.i32(this.frameSize);
+    at.code.op("i32.sub");
+    at.i32(-this.frameAlign);
+    at.code.op("i32.and");
+    at.code.tee(this.frame);
+    at.code.global("set", SP);
+    return at.code.finish();
+  }
+
+  // ---- Locals and operands
+
+  private home(local: number): { locals: number[] } | { address: Address } {
+    let home = this.homes.get(local);
+    if (!home) {
+      const ty = this.typeOf(local);
+      const flat = this.program.flat(ty);
+      home = flat ? { locals: flat.leaves.map((it) => this.newLocal(it)) } : { address: this.slotFor(ty) };
+      this.homes.set(local, home);
+    }
+    return home;
+  }
+  private homeAddress(local: number): Address {
+    return (this.home(local) as { address: Address }).address;
+  }
+  private setHome(local: number) {
+    this.setAll((this.home(local) as { locals: number[] }).locals);
+  }
+
+  value(o: Node): Value {
+    if (o.k === "Copy") {
+      const ty = this.typeOf(o[0]);
+      const home = this.home(o[0]);
+      const whole = "locals" in home ? this.inLocals(ty, this.program.flat(ty)!, home.locals) : this.inMemory(ty, home.address);
+      return this.lane && ty.k === "simd" && ty.count === this.lane.count ? this.fieldOf(whole, 0, this.lane.index) : whole;
+    }
+    const ty = this.concrete(o[0]);
+    const flat = this.program.flat(ty);
+    // The only constant of a type that isn't a scalar is an uninitialized one.
+    if (!flat) return { ty, flat, push: () => {}, pushAll: () => {}, address: this.slotFor(ty) };
+    const push = (i: number) => {
+      let bits = BigInt.asUintN(64, o[1] >> BigInt(64 * i));
+      if (flat.leaves[i] === "i32") {
+        const type = ty.k === "scalar" ? numberOf(ty) : null;
+        if (type?.kind === "int" && type.signed) bits = BigInt.asIntN(type.width, bits);
+      }
+      this.code.constant(flat.leaves[i], bits);
+    };
+    return { ty, flat, push, pushAll: () => flat.leaves.forEach((_, i) => push(i)), address: null };
+  }
+  operand(o: Node) {
+    const value = this.value(o);
+    if (value.flat) value.pushAll();
+    else this.pushAddress(value.address!);
+  }
+  /** Pushes a pointer or a word as an i32. */
+  private word(o: Node) {
+    if (o.k !== "Copy") return this.i32(Number(BigInt.asIntN(32, o[1])));
+    this.operand(o);
+    if (this.value(o).flat!.leaves[0] === "i64") this.code.op("i32.wrap_i64");
+  }
+
+  // ---- Places
+
+  /** Pushes a place's address in this type, but for the offset that it returns. */
+  private place(p: Place, as: "i32" | "i64"): { ty: Concrete; offset: number } {
+    const { code, program } = this;
+    let ty = this.concrete(p.ty), offset = 0;
+    if (as === "i32") this.word(p.pointer);
+    else this.operand(p.pointer);
+    const move = (o: Node, size: number) => {
+      if (o.k !== "Copy") {
+        offset += Number(this.signedConstant(o)) * size;
+        return;
+      }
+      if (as === "i32") this.word(o);
+      else this.operand(o);
+      if (size !== 1) {
+        code.constant(as, BigInt(size));
+        code.op(`${as}.mul`);
+      }
+      code.op(`${as}.add`);
+    };
+    for (const step of p.projections) {
+      if (step.k === "Field") {
+        const field = program.field(ty, step[0], step[1]);
+        offset += field.offset;
+        ty = field.ty;
+      } else if (step.k === "Element") {
+        move(step[0], program.layout(ty.of!).size);
+        ty = ty.of!;
+      } else if (step.k === "Further") move(step[0], program.layout(ty).size);
+    }
+    if (as === "i64" || offset < 0 || offset >= 2 ** 31) {
+      if (offset) {
+        code.constant(as, BigInt(offset));
+        code.op(`${as}.add`);
+      }
+      offset = 0;
+    }
+    return { ty, offset };
+  }
+  private signedConstant(o: Node): bigint {
+    const type = numberOf(this.concrete(o[0]));
+    return type.kind === "int" && type.signed ? BigInt.asIntN(type.width, o[1]) : o[1];
+  }
+  private placeAddress(p: Place): { ty: Concrete; at: Address } {
+    const isPlain = p.projections.every((it) => it.k === "Field" || it.k === "Unaligned" || it[0].k !== "Copy");
+    if (isPlain) {
+      // Pushing it again costs nothing, so it needs no local.
+      const from = this.code.bytes.length;
+      const { ty, offset } = this.place(p, "i32");
+      this.code.bytes.length = from;
+      return { ty, at: { push: () => void this.place(p, "i32"), offset } };
+    }
+    const { ty, offset } = this.place(p, "i32");
+    return { ty, at: { ...this.hold(), offset } };
+  }
+
+  // ---- Tables of methods
+
+  private table(arg: Node): Address {
+    if (arg.k === "Known") {
+      const at = this.link.witnessTable(this.env.get(arg[0]));
+      return { push: () => this.i32(at), offset: 0 };
+    }
+    const own: Address = { push: () => this.word(arg[0]), offset: 0 };
+    if (arg.k === "FromTable") return own;
+    return { push: () => { own.push(); this.code.load("i64", 8, TABLE.part(arg[1])); this.code.op("i32.wrap_i64"); }, offset: 0 };
+  }
+  private known(args: Node[]): Concrete[] {
+    return args.map((it) => (it.k === "Known" ? this.env.get(it[0]) : unsupported("a generic argument from a table")));
+  }
+  /** The function that is meant, if it is known here. */
+  private callee(ref: Node) {
+    if (ref.k === "Function") return { id: ref[0], args: this.known(ref[1]) };
+    if (ref.k !== "Method" || ref[0].k !== "Known") return null;
+    const { id, args } = this.program.method(this.env.get(ref[0][0]), ref[2]);
+    return { id, args: [...args, ...this.known(ref[3])] };
+  }
+  /** Pushes a pointer to a function that is known only as this runs. */
+  private pushCallee(ref: Node) {
+    if (ref.k === "Indirect" || ref.k === "IndirectC") return this.operand(ref[0]);
+    if (ref[3].length) return unsupported("a generic method of a dyn");
+    const table = this.table(ref[0]);
+    table.push();
+    this.code.load("i64", 8, TABLE.method(ref[2]));
+  }
+
+  // ---- Statements
 
   body(statements: Node[]) {
-    for (const s of statements) this.statement(s);
+    for (const s of statements) {
+      this.scoped(() => this.statement(s));
+      if (["Exit", "Return", "Unreachable", "Abort"].includes(s.k)) return;
+    }
   }
 
-  nested(open: "block" | "loop" | "if", inner: () => void) {
+  private nested(open: "block" | "loop" | "if", isMir: boolean, inner: () => void) {
     this.code.open(open);
-    this.labels.push(open !== "if");
+    this.labels.push(isMir);
     inner();
     this.labels.pop();
     this.code.op("end");
   }
 
-  statement(s: Node) {
+  private statement(s: Node) {
     const { code } = this;
     switch (s.k) {
-      case "Assign":
-        this.rvalue(s[1]);
-        return this.assign(s[0]);
-      case "Call": {
-        const callee = s[1].k === "Function" && !s[1][1].length ? this.items.get(s[1][0]) : undefined;
-        if (!callee) return unsupported(s[1].k === "Function" ? "generic calls" : "calls through a pointer or a trait");
-        for (const argument of s[2]) this.operand(argument);
-        code.call(this.indexOf(callee.id));
-        return this.assign(s[0]);
+      case "Assign": return this.assign(s[0], (to) => this.rvalue(s[1], this.typeOf(s[0]), to), s[1]);
+      case "Store": {
+        const { at } = this.placeAddress(s[0]);
+        return this.put(this.value(s[1]), at);
+      }
+      case "Vector": return this.vector(s[0], s[1]);
+      case "Bulk": return this.bulk(s[0], s[1], s[2]);
+      case "Call": return this.call(s[0], s[1], s[2]);
+      case "ReadConstant": {
+        const ty = this.typeOf(s[0]);
+        if (s[1].k === "Known") {
+          const found = this.program.constantOf(this.env.get(s[1][0]), s[3]);
+          if ("value" in found) {
+            code.constant("i64", found.value);
+            return this.setHome(s[0]);
+          }
+          const at = this.link.static(found.static);
+          return this.assign(s[0], (to) => this.give(this.inMemory(ty, { push: () => this.i32(0), offset: at }), to), null);
+        }
+        this.table(s[1]).push();
+        code.load("i64", 8, TABLE.constant(s[3]));
+        code.op("i32.wrap_i64");
+        const at = this.hold();
+        return this.assign(s[0], (to) => this.give(this.inMemory(ty, at), to), null);
+      }
+      case "WithStorage": {
+        this.pushAddress(this.slotFor(this.concrete(s[1])));
+        code.op("i64.extend_i32_u");
+        this.setHome(s[0]);
+        return this.body(s[2]);
       }
       case "Cond":
         this.operand(s[0]);
-        return this.nested("if", () => {
+        return this.nested("if", false, () => {
           this.body(s[1]);
           if (s[2].length) {
             code.op("else");
             this.body(s[2]);
           }
         });
-      case "Switch":
-        return this.arms(s[0], s[1], s[2]);
-      case "Block":
-        return this.nested("block", () => this.body(s[0]));
+      case "Switch": return this.switch(s[0], s[1], s[2]);
+      case "Block": return this.nested("block", true, () => this.body(s[0]));
       case "Loop":
         // Reaching the end of a loop goes round again, and in wasm it doesn't.
-        return this.nested("loop", () => {
+        return this.nested("loop", true, () => {
           this.body(s[0]);
           code.br(0);
         });
-      case "Exit":
-        return code.br(this.depthOf(s[0]));
-      case "Return":
-        this.operand(s[0]);
+      case "Exit": return code.br(this.depthOf(s[0]));
+      case "Return": {
+        const value = this.value(s[0]);
+        if (value.flat) value.pushAll();
+        else this.copy({ push: () => code.get(this.outPointer), offset: 0 }, value.address!, this.program.layout(value.ty).size);
+        // Whether there is a frame isn't known until the end.
+        code.insertLater(() => {
+          if (this.frame < 0) return [];
+          const at = new Emitter(this.link);
+          at.code.get(this.oldTop);
+          at.code.global("set", SP);
+          return at.code.finish();
+        });
         return code.op("return");
+      }
       case "Abort":
-      case "Unreachable":
+        this.i32(["UserAbort", "StackOverflow", "HeapOverflow", "TypeOverflow", "TableOverflow"].indexOf(s[0]));
+        code.call(this.link.import("rattle", "abort", { parameters: ["i32"], results: [] }));
         return code.op("unreachable");
-      case "Label":
-        return;
+      case "Unreachable": return code.op("unreachable");
+      case "Label": return;
     }
     unsupported(`the statement ${s.k}`);
   }
 
-  assign(target: number) {
-    if (this.scalar(this.types[target]).val) this.code.set(this.local(target));
+  /** Runs `make`, which either pushes the value or writes it to the address that it is given. */
+  private assign(target: number, make: (to: Address | null) => void, uses: any) {
+    if (this.program.flat(this.typeOf(target))) {
+      make(null);
+      return this.setHome(target);
+    }
+    const home = this.homeAddress(target);
+    if (!mentions(uses, target)) return make(home);
+    const scratch = this.slotFor(this.typeOf(target));
+    make(scratch);
+    this.copy(home, scratch, this.program.layout(this.typeOf(target)).size);
+  }
+  private give(value: Value, to: Address | null) {
+    if (to) this.put(value, to);
+    else value.pushAll();
   }
 
-  depthOf(exit: number): number {
+  private depthOf(exit: number): number {
     for (let depth = 0; depth < this.labels.length; depth++) {
       if (this.labels[this.labels.length - 1 - depth] && exit-- === 0) return depth;
     }
     throw new Error("an exit leaves more blocks than there are");
   }
 
-  arms(on: Node, arms: { keys: bigint[]; body: Node[] }[], otherwise: Node[]) {
-    if (!arms.length) return this.body(otherwise);
-    const [first, ...rest] = arms;
-    const type = this.typeOf(on);
-    if (type.kind !== "int") return unsupported("a switch on something other than an integer");
-    first.keys.forEach((key, i) => {
-      this.operand(on);
-      this.constant(type, key);
-      this.code.op(`${type.val}.eq`);
-      if (i) this.code.op("i32.or");
-    });
-    if (!first.keys.length) this.code.constant("i32", 0n);
-    this.nested("if", () => {
-      this.body(first.body);
-      this.code.op("else");
-      this.arms(on, rest, otherwise);
-    });
-  }
-
-  typeOf(operand: Node): Scalar {
-    return this.scalar(operand.k === "Copy" ? this.types[operand[0]] : operand[0]);
-  }
-
-  /** Operands are locals or constants, so one can be written twice at no cost. */
-  operand(o: Node) {
-    const type = this.typeOf(o);
-    if (type.kind === "unit") return;
-    if (o.k === "Copy") this.code.get(this.local(o[0]));
-    else this.constant(type, o[1]);
-  }
-
-  constant(type: Scalar, bits: bigint) {
-    if (type.kind === "unit") return;
-    if (type.kind === "int" && type.signed) bits = BigInt.asIntN(type.width, bits);
-    this.code.constant(type.val, bits);
-  }
-
-  /** Brings an i32 that has bits above its type's width back into range. */
-  wrap(type: Int) {
-    const { width, signed } = type;
-    if (width >= 32) return;
-    if (!signed) {
-      this.code.constant("i32", (1n << BigInt(width)) - 1n);
-      this.code.op("i32.and");
-    } else this.code.op(width === 8 ? "i32.extend8_s" : "i32.extend16_s");
-  }
-
-  rvalue(v: Node) {
+  private switch(on: Node, arms: { keys: bigint[]; body: Node[] }[], otherwise: Node[]) {
     const { code } = this;
+    const value = this.value(on);
+    const type = numberOf(value.ty);
+    const keys = arms.flatMap((it) => it.keys);
+    const highest = keys.reduce((a, b) => (b > a ? b : a), 0n);
+    if (type.val === "i32" && keys.length > 3 && highest < BigInt(4 * keys.length + 8)) {
+      // One block for each body, and the innermost holds the jump.
+      const bodies = [...arms.map((it) => it.body), otherwise];
+      this.nested("block", false, () => {
+        const enter = (i: number) => {
+          if (i < 0) {
+            const depths = Array.from({ length: Number(highest) + 1 }, (_, key) => {
+              const arm = arms.findIndex((it) => it.keys.includes(BigInt(key)));
+              return arm < 0 ? arms.length : arm;
+            });
+            value.pushAll();
+            // A small signed integer is extended by its sign, and a key isn't.
+            if (type.kind === "int" && type.signed && type.width < 32) {
+              this.i32(2 ** type.width - 1);
+              code.op("i32.and");
+            }
+            return code.brTable(depths, arms.length);
+          }
+          this.nested("block", false, () => enter(i - 1));
+          this.body(bodies[i]);
+          code.br(i === bodies.length - 1 ? 0 : bodies.length - 1 - i);
+        };
+        enter(bodies.length - 1);
+      });
+      return;
+    }
+    const arm = (i: number) => {
+      if (i === arms.length) return this.body(otherwise);
+      arms[i].keys.forEach((key, n) => {
+        value.flat!.leaves.forEach((leaf, part) => {
+          let bits = BigInt.asUintN(64, key >> BigInt(64 * part));
+          if (type.kind === "int" && type.signed && type.width < 64) bits = BigInt.asIntN(type.width, bits);
+          value.push(part);
+          code.constant(leaf, bits);
+          code.op(`${leaf}.eq` as Op);
+          if (part) code.op("i32.and");
+        });
+        if (n) code.op("i32.or");
+      });
+      if (!arms[i].keys.length) this.i32(0);
+      this.nested("if", false, () => {
+        this.body(arms[i].body);
+        code.op("else");
+        arm(i + 1);
+      });
+    };
+    arm(0);
+  }
+
+  private call(target: number, ref: Node, args: Node[]) {
+    const { code } = this;
+    const callee = this.callee(ref);
+    if (callee && !this.program.functions.has(callee.id)) {
+      this.link.callForeign(this, this.fn, () => args.forEach((it) => this.operand(it)));
+      return this.setHome(target);
+    }
+    const result = this.typeOf(target);
+    const flat = this.program.flat(result);
+    if (!flat) this.pushAddress(this.homeAddress(target));
+    for (const it of args) this.operand(it);
+    if (callee) code.call(this.link.function(callee.id, callee.args));
+    else {
+      this.pushCallee(ref);
+      code.op("i32.wrap_i64");
+      code.callIndirect(this.link.typeIndex(this.link.typeOfCall(args.map((it) => this.value(it).ty), result)));
+    }
+    if (flat) this.setHome(target);
+  }
+
+  private bulk(target: number, op: string, [a, b, size]: Node[]) {
+    if (op === "CompareBytes") {
+      for (const it of [a, b, size]) this.operand(it);
+      this.code.call(this.link.runtime("compare"));
+      return this.setHome(target);
+    }
+    this.word(a);
+    this.word(b);
+    this.word(size);
+    if (op === "FillBytes") this.code.memoryFill();
+    else this.code.memoryCopy();
+  }
+
+  // ---- Coroutines, as Coroutine.antt gives them
+
+  private resumed(): Node[] {
+    const [tag, local, count] = [this.fn.entry[0], this.fn.entry[1], this.fn.entry[2]];
+    const abort: Node = { k: "Abort", 0: "UserAbort" };
+    const fromLabel = (number: number, body: Node[]): Node[] | null => {
+      for (let i = 0; i < body.length; i++) {
+        const part = inside(number, body[i]);
+        if (part) return [...part, ...body.slice(i + 1)];
+      }
+      return null;
+    };
+    const inside = (number: number, s: Node): Node[] | null => {
+      switch (s.k) {
+        case "Label": return s[0] === number ? [] : null;
+        case "Block": {
+          const part = fromLabel(number, s[0]);
+          return part && [{ k: "Block", 0: part }];
+        }
+        case "Loop": {
+          const part = fromLabel(number, s[0]);
+          return part && [{ k: "Block", 0: part }, s];
+        }
+        case "Cond": return fromLabel(number, s[1]) ?? fromLabel(number, s[2]);
+        case "Switch":
+          for (const { body } of [...s[1], { body: s[2] }]) {
+            const part = fromLabel(number, body);
+            if (part) return part;
+          }
+      }
+      return null;
+    };
+    const arms = Array.from({ length: count }, (_, i) => ({ keys: [BigInt(i)], body: fromLabel(i, this.fn.body) ?? [abort] }));
+    return [
+      { k: "Assign", 0: local, 1: { k: "Load", 0: tag } },
+      { k: "Switch", 0: { k: "Copy", 0: local }, 1: arms, 2: [abort] },
+    ];
+  }
+
+  // ---- Expressions
+
+  /** Pushes a value of this type, or writes it to `to` if the type is kept in memory. */
+  private rvalue(v: Node, ty: Concrete, to: Address | null) {
+    const { code, program } = this;
+    const word = (n: number | bigint) => code.constant("i64", BigInt(n));
     switch (v.k) {
-      case "Operand": return this.operand(v[0]);
+      case "Operand": return this.give(this.value(v[0]), to);
       // Gives a NaN its bits. In wasm it has some already.
       case "ChooseBits": return this.operand(v[1]);
-      case "Unary": return this.unary(v[0], this.scalar(v[1]), v[2]);
-      case "Binary": return this.binary(v[0], this.scalar(v[1]), v[2], v[3]);
+      case "Unary": return this.unary(v[0], this.concrete(v[1]), this.value(v[2]));
+      case "Binary": return this.binary(v[0], this.concrete(v[1]), this.value(v[2]), this.value(v[3]));
       case "Cast": case "TruncatingCast": case "SaturatingCast": case "RoundingCast": {
-        const [from, to, value] = v.k === "RoundingCast" ? [v[1], v[2], v[3]] : [v[0], v[1], v[2]];
-        this.operand(value);
-        return this.cast(v.k, this.scalar(from), this.scalar(to));
+        const [from, into, value] = v.k === "RoundingCast" ? [v[1], v[2], v[3]] : [v[0], v[1], v[2]];
+        return this.cast(v.k, this.concrete(from), this.concrete(into), this.value(value));
       }
       case "BitCast": {
-        const from = this.scalar(v[0]).val, to = this.scalar(v[1]).val;
+        const from = numberOf(this.concrete(v[0])).val, into = numberOf(this.concrete(v[1])).val;
         this.operand(v[2]);
-        if (from !== to) code.op(`${to}.reinterpret_${from}` as Op);
+        if (from !== into) code.op(`${into}.reinterpret_${from}` as Op);
         return;
       }
+      case "Construct": return this.construct(ty, v[1], v[2].map((it: Node) => this.value(it)), to);
+      case "Extract": return this.give(this.fieldOf(this.value(v[0]), v[1], v[2]), to);
+      case "VariantOf": {
+        const value = this.value(v[0]);
+        if (program.variantCount(value.ty) <= 1) return this.i32(0);
+        return value.flat ? value.push(0) : this.loadVariant(value.ty, value.address!);
+      }
+      case "Load": {
+        const { ty: own, at } = this.placeAddress(v[0]);
+        return this.give(this.inMemory(own, at), to);
+      }
+      case "AddressOf": return void this.place(v[0], "i64");
+      case "VariantAt": {
+        const { ty: own, at } = this.placeAddress(v[0]);
+        return program.variantCount(own) <= 1 ? this.i32(0) : this.loadVariant(own, at);
+      }
+      case "SizeOf": return word(program.layout(this.concrete(v[0])).size);
+      case "AlignOf": return word(program.layout(this.concrete(v[0])).align);
+      case "SizeFrom": case "AlignFrom": {
+        const which = v.k === "SizeFrom" ? "size" : "align";
+        if (v[0].k === "Known") return word(program.layout(this.env.get(v[0][0]))[which]);
+        this.table(v[0]).push();
+        return code.load("i64", 8, TABLE[which]);
+      }
+      case "ConstValue": return word(this.env.get(v[0]).value);
+      case "IsSame":
+        if (v[0].k === "Known" && v[1].k === "Known") return this.i32(this.env.get(v[0][0]) === this.env.get(v[1][0]) ? 1 : 0);
+        this.table(v[0]).push();
+        this.table(v[1]).push();
+        return code.op("i32.eq");
+      case "FunctionPointer": {
+        const callee = this.callee(v[0]);
+        return callee ? word(this.link.functionPointer(callee.id, callee.args)) : this.pushCallee(v[0]);
+      }
+      case "CFunctionPointer": return word(this.link.functionPointer(v[0], []));
+      case "TablePointer": return word(this.link.witnessTable(this.env.get(v[0])));
+      case "StaticPointer": case "ThreadLocalPointer": return word(this.link.static(v[0]));
+      case "Intrinsic": return this.intrinsic(v[0], v[1], ty, to);
     }
     unsupported(`the expression ${v.k}`);
   }
 
-  cast(how: string, from: Scalar, to: Scalar) {
+  private construct(ty: Concrete, variant: number, fields: Value[], to: Address | null) {
+    const { program, code } = this;
+    const flat = program.flat(ty);
+    if (!flat) {
+      fields.forEach((it, i) => this.put(it, further(to!, program.field(ty, variant, i).offset)));
+      if (ty.k === "named") this.storeTag(program.layout(ty), variant, to!);
+      return;
+    }
+    // In the order of the leaves, so that they are all on the stack before any is set.
+    const from: (() => void)[] = [];
+    fields.forEach((field, i) => {
+      const leaves = flat.fields[variant][i] ?? [];
+      if (field.address && leaves.length > 1) {
+        const locals = field.flat!.leaves.map((it) => this.temp(it));
+        field.pushAll();
+        this.setAll(locals);
+        leaves.forEach((leaf, n) => (from[leaf] = () => code.get(locals[n])));
+      } else leaves.forEach((leaf, n) => (from[leaf] = () => field.push(n)));
+    });
+    if (program.variantCount(ty) > 1) from[0] = () => this.i32(variant);
+    flat.leaves.forEach((leaf, i) => (from[i] ? from[i]() : code.constant(leaf, 0n)));
+  }
+
+  // ---- Numbers
+
+  private runtime(name: string) {
+    this.code.call(this.link.runtime(name));
+  }
+  /** Brings an i32 that has bits above its type's width back into range. */
+  private wrap(type: { width: number; signed: boolean }) {
+    const { width, signed } = type;
+    if (width >= 32) return;
+    if (!signed) {
+      this.i32(2 ** width - 1);
+      this.code.op("i32.and");
+    } else this.code.op(width === 8 ? "i32.extend8_s" : "i32.extend16_s");
+  }
+  /** Pushes a value, and leaves it in locals too. */
+  private keep(type: ValType): number {
+    const local = this.temp(type);
+    this.code.set(local);
+    return local;
+  }
+
+  private cast(how: string, fromTy: Concrete, toTy: Concrete, value: Value) {
     const { code } = this;
-    if (from.kind === "unit" || to.kind === "unit") return unsupported("a cast of ()");
+    const from = numberOf(fromTy), to = numberOf(toTy);
     if (from.kind === "float" && to.kind === "float") {
+      value.pushAll();
       if (from.val !== to.val) code.op(to.val === "f32" ? "f32.demote_f64" : "f64.promote_f32");
-    } else if (from.kind === "int" && to.kind === "float") {
-      code.op(`${to.val}.convert_${from.val}_${from.signed ? "s" : "u"}` as Op);
-    } else if (from.kind === "float" && to.kind === "int") {
-      if (how === "SaturatingCast" && to.width < 32) return unsupported("a saturating cast to a small integer");
+      return;
+    }
+    if (from.kind === "int" && to.kind === "float") {
+      value.pushAll();
+      if (from.width === 128) return unsupported("a float from a 128-bit integer");
+      return code.op(`${to.val}.convert_${from.val}_${from.signed ? "s" : "u"}` as Op);
+    }
+    if (from.kind === "float" && to.kind === "int") {
+      if (to.width === 128) return unsupported("a 128-bit integer from a float");
+      value.pushAll();
       code.truncSat(to.val, from.val, to.signed);
-    } else if (from.kind === "int" && to.kind === "int") {
-      if (how === "SaturatingCast") return unsupported("a saturating cast between integers");
-      if (from.val === "i32" && to.val === "i64") code.op(from.signed ? "i64.extend_i32_s" : "i64.extend_i32_u");
-      if (from.val === "i64" && to.val === "i32") code.op("i32.wrap_i64");
-      if (how === "TruncatingCast") this.wrap(to);
+      if (how === "SaturatingCast" && to.width < 32) this.clampSmall(to);
+      return;
+    }
+    if (from.kind !== "int" || to.kind !== "int") return;
+    if (how === "SaturatingCast") return unsupported("a saturating cast between integers");
+    if (from.width === 128) {
+      value.push(0);
+      if (to.width === 128) return value.push(1);
+      if (to.val === "i32") code.op("i32.wrap_i64");
+      return this.wrap(to);
+    }
+    value.pushAll();
+    if (from.val === "i32" && to.val === "i64") code.op(from.signed ? "i64.extend_i32_s" : "i64.extend_i32_u");
+    if (from.val === "i64" && to.val === "i32") code.op("i32.wrap_i64");
+    if (how === "TruncatingCast" && to.width < from.width || to.signed !== from.signed && to.width < 32) this.wrap(to);
+    if (to.width === 128) {
+      const low = this.keep("i64");
+      code.get(low);
+      if (from.signed) {
+        code.get(low);
+        code.constant("i64", 63n);
+        code.op("i64.shr_s");
+      } else code.constant("i64", 0n);
+    }
+  }
+  /** Takes an i32, and stops it at the ends of a smaller type. */
+  private clampSmall(type: { width: number; signed: boolean }) {
+    const least = type.signed ? -(2 ** (type.width - 1)) : 0;
+    const most = type.signed ? 2 ** (type.width - 1) - 1 : 2 ** type.width - 1;
+    const suffix = type.signed ? "s" : "u";
+    for (const [limit, test] of [[least, "gt"], [most, "lt"]] as const) {
+      const it = this.keep("i32");
+      this.code.get(it);
+      this.i32(limit);
+      this.code.get(it);
+      this.i32(limit);
+      this.code.op(`i32.${test}_${suffix}` as Op);
+      this.code.op("select");
     }
   }
 
-  unary(op: Node, type: Scalar, a: Node) {
+  private unary(op: Node, ty: Concrete, a: Value) {
     const { code } = this;
-    if (type.kind === "unit") return unsupported("an operator on ()");
+    const type = numberOf(ty);
+    const { val } = type;
     if (type.kind === "float") {
-      this.operand(a);
-      if (op.k === "IsNan") {
-        this.operand(a);
-        return code.op(`${type.val}.ne`);
+      if (op.k === "ToWhole" && op[1] === "TiesAway") {
+        // The largest number below a half, since adding a half can round up to the next whole one.
+        a.pushAll();
+        code.constant(val, val === "f32" ? 0x3effffffn : 0x3fdfffffffffffffn);
+        a.pushAll();
+        code.op(`${val}.copysign` as Op);
+        code.op(`${val}.add`);
+        return code.op(`${val}.trunc` as Op);
       }
+      a.pushAll();
+      if (op.k === "IsNan") {
+        a.pushAll();
+        return code.op(`${val}.ne`);
+      }
+      if (op.k === "Canonical") return;
       const whole: Record<string, string> = { TowardZero: "trunc", TowardNegative: "floor", TowardPositive: "ceil", TiesEven: "nearest" };
       const name = op.k === "ToWhole" ? whole[op[1]] : ({ Neg: "neg", Abs: "abs", Sqrt: "sqrt" } as Record<string, string>)[op.k];
-      return name ? code.op(`${type.val}.${name}` as Op) : unsupported(`${op.k} on a float`);
+      return name ? code.op(`${val}.${name}` as Op) : unsupported(`${op.k} on a float`);
     }
-    const { val, width } = type;
-    if (op.k === "Neg") {
-      code.constant(val, 0n);
-      this.operand(a);
-      return code.op(`${val}.sub`);
-    }
-    this.operand(a);
-    if (op.k === "Not") {
-      code.constant(val, type.width === 1 ? 1n : -1n);
-      code.op(`${val}.xor`);
-      return this.wrap(type);
-    }
-    if (width === 32 || width === 64) {
-      const name = ({ LeadingZeros: "clz", TrailingZeros: "ctz", CountOnes: "popcnt" } as Record<string, string>)[op.k];
-      if (name) return code.op(`${val}.${name}` as Op);
+    if (type.width === 128) return this.unaryWide(op, type.signed, a);
+    const { width } = type;
+    switch (op.k) {
+      case "Neg":
+        code.constant(val, 0n);
+        a.pushAll();
+        return code.op(`${val}.sub`);
+      case "Not":
+        a.pushAll();
+        code.constant(val, width === 1 ? 1n : -1n);
+        code.op(`${val}.xor`);
+        return this.wrap(type);
+      case "Abs":
+        code.constant(val, 0n);
+        a.pushAll();
+        code.op(`${val}.sub`);
+        a.pushAll();
+        a.pushAll();
+        code.constant(val, 0n);
+        code.op(`${val}.lt_s` as Op);
+        code.op("select");
+        if (op[0] === "Saturating") return unsupported("a saturating abs");
+        return this.wrap(type);
+      case "LeadingZeros": case "TrailingZeros": case "CountOnes": {
+        a.pushAll();
+        const mask = (1n << BigInt(width)) - 1n;
+        if (op.k === "TrailingZeros") {
+          // A bit above the type's own stops the count at its width.
+          if (width < 32) {
+            code.constant(val, mask + 1n);
+            code.op("i32.or");
+          }
+          return code.op(`${val}.ctz`);
+        }
+        if (width < 32 && type.signed) {
+          code.constant(val, mask);
+          code.op("i32.and");
+        }
+        if (op.k === "CountOnes") return code.op(`${val}.popcnt`);
+        code.op(`${val}.clz`);
+        if (width < 32) {
+          this.i32(32 - width);
+          code.op("i32.sub");
+        }
+        return;
+      }
+      case "SwapBytes": case "ReverseBits": {
+        a.pushAll();
+        const bits = op.k === "SwapBytes" ? 8 : 1;
+        if (width === 8 && bits === 8) return;
+        this.reverse(val, width, bits);
+        return this.wrap(type);
+      }
     }
     unsupported(`${op.k} on ${width}-bit integers`);
   }
-
-  binary(op: Node, type: Scalar, a: Node, b: Node) {
+  /** Reverses the order of an integer's groups of this many bits, by swapping ever larger halves. */
+  private reverse(val: "i32" | "i64", width: number, bits: number) {
     const { code } = this;
-    if (type.kind === "unit") return unsupported("an operator on ()");
+    for (let by = bits; by < width; by *= 2) {
+      const it = this.keep(val);
+      let mask = 0n;
+      for (let i = 0; i < width; i += 2 * by) mask |= ((1n << BigInt(by)) - 1n) << BigInt(i);
+      code.get(it);
+      code.constant(val, BigInt(by));
+      code.op(`${val}.shr_u`);
+      code.constant(val, mask);
+      code.op(`${val}.and`);
+      code.get(it);
+      code.constant(val, mask);
+      code.op(`${val}.and`);
+      code.constant(val, BigInt(by));
+      code.op(`${val}.shl`);
+      code.op(`${val}.or`);
+    }
+  }
+
+  private unaryWide(op: Node, signed: boolean, a: Value) {
+    const { code } = this;
+    const low = () => a.push(0), high = () => a.push(1);
+    const zero = () => code.constant("i64", 0n);
+    switch (op.k) {
+      case "Not":
+        for (const part of [low, high]) {
+          part();
+          code.constant("i64", -1n);
+          code.op("i64.xor");
+        }
+        return;
+      case "Neg": case "Abs": {
+        const negate = () => {
+          zero(); low(); code.op("i64.sub");
+          zero(); high(); code.op("i64.sub");
+          low(); zero(); code.op("i64.ne"); code.op("i64.extend_i32_u"); code.op("i64.sub");
+        };
+        negate();
+        if (op.k === "Neg") return;
+        const h = this.keep("i64"), l = this.keep("i64");
+        for (const [own, other] of [[l, low], [h, high]] as const) {
+          code.get(own); other(); high(); zero(); code.op("i64.lt_s"); code.op("select");
+        }
+        return;
+      }
+      case "LeadingZeros": case "TrailingZeros": {
+        const [first, second, name] = op.k === "LeadingZeros" ? [high, low, "clz"] : [low, high, "ctz"];
+        second(); code.op(`i64.${name}` as Op); code.constant("i64", 64n); code.op("i64.add");
+        first(); code.op(`i64.${name}` as Op);
+        first(); code.op("i64.eqz"); code.op("select");
+        return zero();
+      }
+      case "CountOnes":
+        low(); code.op("i64.popcnt"); high(); code.op("i64.popcnt"); code.op("i64.add");
+        return zero();
+      case "SwapBytes": case "ReverseBits":
+        for (const part of [high, low]) {
+          part();
+          this.reverse("i64", 64, op.k === "SwapBytes" ? 8 : 1);
+        }
+        return;
+    }
+    unsupported(`${op.k} on 128-bit integers`);
+  }
+
+  private binary(op: Node, ty: Concrete, a: Value, b: Value) {
+    const { code } = this;
+    const type = numberOf(ty);
     const { val } = type;
+    if (type.kind === "int" && type.width === 128) return this.binaryWide(op, type.signed, a, b);
     const sign = type.kind === "int" ? (type.signed ? "_s" : "_u") : "";
     const both = (name: string) => {
-      this.operand(a);
-      this.operand(b);
+      a.pushAll();
+      b.pushAll();
       code.op(`${val}.${name}` as Op);
     };
-    const [mode] = [op[0]];
+    const mode = op[0];
 
     switch (op.k) {
-      case "Eq": case "Ne":
-        return both(op.k.toLowerCase());
-      case "Lt": case "Le": case "Gt": case "Ge":
-        return both(op.k.toLowerCase() + sign);
+      case "Eq": case "Ne": return both(op.k.toLowerCase());
+      case "Lt": case "Le": case "Gt": case "Ge": return both(op.k.toLowerCase() + sign);
       case "ThreeWay":
         both("gt" + sign);
         both("lt" + sign);
         return code.op("i32.sub");
       case "Min": case "Max":
         // `select` takes the first if the test holds.
-        this.operand(b);
-        this.operand(a);
+        b.pushAll();
+        a.pushAll();
         both((op.k === "Min" ? "gt" : "lt") + sign);
         if (type.kind === "float") {
-          this.operand(a);
-          this.operand(a);
-          code.op(`${type.val}.ne`);
+          a.pushAll();
+          a.pushAll();
+          code.op(`${val}.ne`);
           code.op("i32.or");
         }
         return code.op("select");
     }
 
     if (type.kind === "float") {
+      if (op.k === "Rem") {
+        a.pushAll();
+        if (val === "f32") code.op("f64.promote_f32");
+        code.op("i64.reinterpret_f64");
+        b.pushAll();
+        if (val === "f32") code.op("f64.promote_f32");
+        code.op("i64.reinterpret_f64");
+        this.runtime("float_rem");
+        code.op("f64.reinterpret_i64");
+        if (val === "f32") code.op("f32.demote_f64");
+        return;
+      }
       const names: Record<string, string> = { Add: "add", Sub: "sub", Mul: "mul", Div: "div", Minimum: "min", Maximum: "max", CopySign: "copysign" };
       return names[op.k] ? both(names[op.k]) : unsupported(`${op.k} on floats`);
     }
 
-    if (mode === "Saturating") return unsupported("saturating arithmetic");
+    const { width, signed } = type;
+    if (mode === "Saturating") return this.saturating(op.k, type, a, b);
     switch (op.k) {
       case "Add": case "Sub": case "Mul":
         both(op.k.toLowerCase());
         // A strict operation never overflows: the prover has to show that, so it needs no wrap.
         return mode === "Wrapping" ? this.wrap(type) : undefined;
-      case "Div":
-        // wasm traps on MIN / -1, where a wrapping division gives MIN.
-        if (mode === "Wrapping" && type.signed) return unsupported("a wrapping signed division");
-        return both("div" + sign);
-      case "Rem":
-        return both("rem" + sign);
+      case "Div": case "Rem":
+        if (mode === "Wrapping" && signed) {
+          // wasm traps on MIN / -1, where a wrapping division gives MIN. -a is right for any a.
+          const isDiv = op.k === "Div";
+          b.pushAll();
+          code.constant(val, -1n);
+          code.op(`${val}.eq`);
+          const result = this.temp(val);
+          this.if(() => {
+            code.constant(val, 0n);
+            if (isDiv) {
+              a.pushAll();
+              code.op(`${val}.sub`);
+              this.wrap(type);
+            }
+            code.set(result);
+          }, () => {
+            both(isDiv ? "div_s" : "rem_s");
+            code.set(result);
+          });
+          return code.get(result);
+        }
+        return both(op.k.toLowerCase() + sign);
       case "BitAnd": return both("and");
       case "BitOr": return both("or");
       case "BitXor": return both("xor");
-      case "Shl": case "Shr": case "RotateLeft": case "RotateRight": {
-        const isRotate = op.k.startsWith("Rotate");
-        if (isRotate && type.width < 32) return unsupported("rotating a small integer");
-        this.operand(a);
-        this.operand(b);
-        const amount = this.typeOf(b);
-        if (amount.val === "i32" && val === "i64") code.op("i64.extend_i32_u");
-        if (amount.val === "i64" && val === "i32") code.op("i32.wrap_i64");
+      case "BitNand":
+        both("and");
+        code.constant(val, width === 1 ? 1n : -1n);
+        code.op(`${val}.xor`);
+        return this.wrap(type);
+      case "Shl": case "Shr":
+        a.pushAll();
+        this.amount(b, val);
         // wasm takes the amount modulo 32 or 64 itself.
-        if (type.width < 32) {
-          code.constant("i32", BigInt(type.width - 1));
+        if (width < 32) {
+          this.i32(width - 1);
           code.op("i32.and");
         }
-        const names: Record<string, string> = { Shl: "shl", Shr: "shr" + sign, RotateLeft: "rotl", RotateRight: "rotr" };
-        code.op(`${val}.${names[op.k]}` as Op);
+        code.op(`${val}.${op.k === "Shl" ? "shl" : "shr" + sign}` as Op);
         return op.k === "Shl" ? this.wrap(type) : undefined;
+      case "RotateLeft": case "RotateRight": {
+        const isLeft = op.k === "RotateLeft";
+        if (width >= 32) {
+          a.pushAll();
+          this.amount(b, val);
+          return code.op(`${val}.${isLeft ? "rotl" : "rotr"}`);
+        }
+        // Repeats the number in an i32's upper bits, and then shifts.
+        const amount = this.temp("i32"), twice = this.temp("i32");
+        this.amount(b, "i32");
+        this.i32(width - 1);
+        code.op("i32.and");
+        code.set(amount);
+        a.pushAll();
+        this.wrap({ width, signed: false });
+        code.tee(twice);
+        code.get(twice);
+        this.i32(width);
+        code.op("i32.shl");
+        code.op("i32.or");
+        if (isLeft) this.i32(width);
+        code.get(amount);
+        if (isLeft) code.op("i32.sub");
+        code.op("i32.shr_u");
+        return this.wrap(type);
       }
     }
     unsupported(`the operator ${op.k}`);
+  }
+  /** Pushes how far to shift, which can have another type than what is shifted. */
+  private amount(b: Value, val: "i32" | "i64") {
+    b.push(0);
+    const own = b.flat!.leaves[0];
+    if (own === "i32" && val === "i64") this.code.op("i64.extend_i32_u");
+    if (own === "i64" && val === "i32") this.code.op("i32.wrap_i64");
+  }
+
+  private saturating(op: string, type: { width: number; signed: boolean; val: "i32" | "i64" }, a: Value, b: Value) {
+    const { code } = this;
+    const { width, signed, val } = type;
+    if (op !== "Add" && op !== "Sub") return unsupported(`a saturating ${op}`);
+    this.overflowing(op, type, a, b, null);
+    const overflowed = this.keep("i32"), result = this.keep(val);
+    const most = signed ? (1n << BigInt(width - 1)) - 1n : (1n << BigInt(width)) - 1n;
+    if (signed) {
+      // It overflows toward the first number's own sign.
+      a.pushAll();
+      code.constant(val, BigInt((val === "i32" ? 32 : 64) - 1));
+      code.op(`${val}.shr_s`);
+      code.constant(val, most);
+      code.op(`${val}.xor`);
+    } else code.constant(val, op === "Add" ? most : 0n);
+    code.get(result);
+    code.get(overflowed);
+    code.op("select");
+  }
+
+  /** Pushes the wrapped result, and then whether it overflowed. */
+  private overflowing(op: string, type: { width: number; signed: boolean; val: "i32" | "i64" }, a: Value, b: Value, carry: Value | null) {
+    const { code } = this;
+    const { width, signed, val } = type;
+    const name = op.toLowerCase();
+    const extend = signed ? "i64.extend_i32_s" : "i64.extend_i32_u";
+    if (width <= 32) {
+      // An i64 holds the exact result.
+      for (const it of [a, b]) {
+        it.pushAll();
+        code.op(extend);
+        if (it === b) code.op(`i64.${name}` as Op);
+      }
+      if (carry) {
+        carry.pushAll();
+        code.op("i64.extend_i32_u");
+        code.op(`i64.${name}` as Op);
+      }
+      const exact = this.keep("i64");
+      code.get(exact);
+      code.op("i32.wrap_i64");
+      this.wrap(type);
+      const result = this.temp("i32");
+      code.tee(result);
+      code.get(result);
+      code.op(extend);
+      code.get(exact);
+      return code.op("i64.ne");
+    }
+    if (op === "Mul") {
+      a.pushAll();
+      b.pushAll();
+      this.runtime("mul64");
+      const high = this.keep("i64"), low = this.keep("i64");
+      code.get(low);
+      if (!signed) {
+        code.get(high);
+        code.constant("i64", 0n);
+        return code.op("i64.ne");
+      }
+      this.signedHigh(high, a, b);
+      code.get(low);
+      code.constant("i64", 63n);
+      code.op("i64.shr_s");
+      return code.op("i64.ne");
+    }
+    const result = this.temp(val);
+    a.pushAll();
+    b.pushAll();
+    code.op(`i64.${name}` as Op);
+    if (carry) {
+      carry.pushAll();
+      code.op("i64.extend_i32_u");
+      code.op(`i64.${name}` as Op);
+    }
+    code.tee(result);
+    if (signed) {
+      // The operands' signs say which the result should have.
+      a.pushAll();
+      code.get(result);
+      code.op("i64.xor");
+      if (op === "Add") b.pushAll();
+      else a.pushAll();
+      if (op === "Add") code.get(result);
+      else b.pushAll();
+      code.op("i64.xor");
+      code.op("i64.and");
+      code.constant("i64", 0n);
+      return code.op("i64.lt_s");
+    }
+    const [x, y] = op === "Add" ? [() => code.get(result), () => a.pushAll()] : [() => a.pushAll(), () => b.pushAll()];
+    x();
+    y();
+    code.op("i64.lt_u");
+    if (carry) {
+      // With a carry, a result equal to the first operand has gone all the way round too.
+      x();
+      y();
+      code.op("i64.eq");
+      carry.pushAll();
+      code.op("i32.and");
+      code.op("i32.or");
+    }
+  }
+  /** Pushes a signed product's high half, from the high half of the unsigned one. */
+  private signedHigh(high: number, a: Value, b: Value) {
+    const { code } = this;
+    code.get(high);
+    for (const [x, y] of [[a, b], [b, a]]) {
+      x.pushAll();
+      code.constant("i64", 63n);
+      code.op("i64.shr_s");
+      y.pushAll();
+      code.op("i64.and");
+      code.op("i64.sub");
+    }
+  }
+
+  /** Pushes a number's high half's sign, as all zeros or all ones. */
+  private fill(signed: boolean, a: Value) {
+    if (!signed) return this.code.constant("i64", 0n);
+    a.push(1);
+    this.code.constant("i64", 63n);
+    this.code.op("i64.shr_s");
+  }
+
+  private binaryWide(op: Node, signed: boolean, a: Value, b: Value) {
+    const { code } = this;
+    const sign = signed ? "_s" : "_u";
+    const half = (i: number, name: string) => {
+      a.push(i);
+      b.push(i);
+      code.op(`i64.${name}` as Op);
+    };
+    const isLess = (x: Value, y: Value) => {
+      x.push(1); y.push(1); code.op(`i64.lt${sign}`);
+      x.push(1); y.push(1); code.op("i64.eq");
+      x.push(0); y.push(0); code.op("i64.lt_u");
+      code.op("i32.and"); code.op("i32.or");
+    };
+    if (op[0] === "Saturating") return unsupported("saturating 128-bit arithmetic");
+    switch (op.k) {
+      case "BitAnd": half(0, "and"); return half(1, "and");
+      case "BitOr": half(0, "or"); return half(1, "or");
+      case "BitXor": half(0, "xor"); return half(1, "xor");
+      case "Eq": half(0, "eq"); half(1, "eq"); return code.op("i32.and");
+      case "Ne": half(0, "ne"); half(1, "ne"); return code.op("i32.or");
+      case "Lt": return isLess(a, b);
+      case "Gt": return isLess(b, a);
+      case "Ge": isLess(a, b); return code.op("i32.eqz");
+      case "Le": isLess(b, a); return code.op("i32.eqz");
+      case "ThreeWay": isLess(b, a); isLess(a, b); return code.op("i32.sub");
+      case "Min": case "Max": {
+        const [x, y] = op.k === "Min" ? [b, a] : [a, b];
+        isLess(x, y);
+        const other = this.keep("i32");
+        for (const i of [0, 1]) {
+          b.push(i);
+          a.push(i);
+          code.get(other);
+          code.op("select");
+        }
+        return;
+      }
+      case "Add": case "Sub": return this.addWide(op.k, a, b, null);
+      case "Mul":
+        a.pushAll();
+        b.pushAll();
+        return this.runtime("mul");
+      case "Shl": case "Shr":
+        a.pushAll();
+        this.amount(b, "i32");
+        this.i32(127);
+        code.op("i32.and");
+        if (op.k === "Shl") return this.runtime("shl");
+        this.fill(signed, a);
+        return this.runtime("shr");
+      case "RotateLeft": case "RotateRight":
+        a.pushAll();
+        this.amount(b, "i32");
+        return this.runtime(op.k === "RotateLeft" ? "rotate_left" : "rotate_right");
+      case "Div": case "Rem":
+        a.pushAll();
+        b.pushAll();
+        return this.runtime(`${signed ? "signed_" : ""}${op.k.toLowerCase()}`);
+    }
+    unsupported(`${op.k} on 128-bit integers`);
+  }
+  private addWide(op: "Add" | "Sub", a: Value, b: Value, carry: Value | null) {
+    const { code } = this;
+    const name = op === "Add" ? "i64.add" : "i64.sub";
+    const low = this.temp("i64");
+    a.push(0); b.push(0); code.op(name);
+    if (carry) { carry.pushAll(); code.op("i64.extend_i32_u"); code.op(name); }
+    code.tee(low);
+    a.push(1); b.push(1); code.op(name);
+    const [x, y] = op === "Add" ? [() => code.get(low), () => a.push(0)] : [() => a.push(0), () => b.push(0)];
+    x(); y(); code.op("i64.lt_u");
+    if (carry) { x(); y(); code.op("i64.eq"); carry.pushAll(); code.op("i32.and"); code.op("i32.or"); }
+    code.op("i64.extend_i32_u");
+    code.op(name);
+  }
+
+  /** The operations with two results, which go into a struct of both. */
+  private wide(op: string, [a, b, ...more]: Value[]) {
+    const { code } = this;
+    const type = numberOf(a.ty);
+    if (type.kind !== "int") return unsupported(`${op} on floats`);
+    const { width, signed } = type;
+    if (op.startsWith("Overflowing")) {
+      const name = op.slice(11);
+      if (width < 128) return this.overflowing(name, type, a, b, more[0] ?? null);
+      if (name === "Mul") {
+        a.pushAll();
+        b.pushAll();
+        return this.runtime(signed ? "signed_overflowing_mul" : "overflowing_mul");
+      }
+      this.addWide(name as "Add" | "Sub", a, b, more[0] ?? null);
+      const high = this.keep("i64"), low = this.keep("i64");
+      code.get(low);
+      code.get(high);
+      if (signed) {
+        a.push(1); code.get(high); code.op("i64.xor");
+        if (name === "Add") { b.push(1); code.get(high); } else { a.push(1); b.push(1); }
+        code.op("i64.xor"); code.op("i64.and"); code.constant("i64", 0n);
+        return code.op("i64.lt_s");
+      }
+      const result: Value = { ...a, push: (i) => code.get(i ? high : low), pushAll: () => {} };
+      const [x, y] = name === "Add" ? [result, a] : [a, b];
+      const less = { k: "Lt" }, same = { k: "Eq" };
+      this.binaryWide(less, false, x, y);
+      if (more[0]) {
+        this.binaryWide(same, false, x, y);
+        more[0].pushAll(); code.op("i32.and"); code.op("i32.or");
+      }
+      return;
+    }
+    if (op !== "WideningMul") return unsupported(op);
+    if (width < 64) {
+      const extend = signed ? "i64.extend_i32_s" : "i64.extend_i32_u";
+      a.pushAll(); code.op(extend); b.pushAll(); code.op(extend); code.op("i64.mul");
+      for (const it of more) { it.pushAll(); code.op(extend); code.op("i64.add"); }
+      const product = this.keep("i64");
+      code.get(product); code.op("i32.wrap_i64"); this.wrap({ width, signed: false });
+      code.get(product); code.constant("i64", BigInt(width)); code.op("i64.shr_s"); code.op("i32.wrap_i64");
+      return this.wrap(type);
+    }
+    if (width === 128) return unsupported("a 256-bit product");
+    if (more.length && signed) return unsupported("a signed product with a carry");
+    a.pushAll();
+    b.pushAll();
+    this.runtime("mul64");
+    const high = this.keep("i64"), low = this.keep("i64");
+    for (const it of more) {
+      code.get(low); it.pushAll(); code.op("i64.add"); code.set(low);
+      code.get(high); code.get(low); it.pushAll(); code.op("i64.lt_u"); code.op("i64.extend_i32_u"); code.op("i64.add"); code.set(high);
+    }
+    code.get(low);
+    if (signed) this.signedHigh(high, a, b);
+    else code.get(high);
+  }
+
+  // ---- Intrinsics
+
+  private intrinsic(op: Node, operands: Node[], ty: Concrete, to: Address | null) {
+    const { code, program } = this;
+    const values = operands.map((it) => this.value(it));
+    const [a, b, c] = values;
+    const access = (own: Concrete): Address => {
+      this.word(operands[0]);
+      void own;
+      return this.hold();
+    };
+    switch (op.k) {
+      case "Wide": return this.wide(op[0], values);
+      case "Select": {
+        if (to) {
+          a.pushAll();
+          return this.if(() => this.put(b, to), () => this.put(c, to));
+        }
+        const pick = [b, c].map((it) => {
+          if (!it.address) return it.push;
+          const locals = it.flat!.leaves.map((leaf) => this.temp(leaf));
+          it.pushAll();
+          this.setAll(locals);
+          return (i: number) => code.get(locals[i]);
+        });
+        return b.flat!.leaves.forEach((_, i) => {
+          pick[0](i);
+          pick[1](i);
+          a.pushAll();
+          code.op("select");
+        });
+      }
+      case "Repeat": {
+        const array = this.concrete(op[0]);
+        if (!to) return this.construct(array, 0, Array(program.flat(array)!.leaves.length ? array.count : 0).fill(a), null);
+        return this.repeat(a, array.count, to);
+      }
+      case "BlackBox": return this.give(a, to);
+      case "Transmute": {
+        const isPlain = (it: Value) => it.ty.k === "scalar" && it.flat!.leaves.length === 1;
+        const own = this.inMemory(ty, to ?? { push: () => {}, offset: 0 });
+        const from = this.concrete(op[0]), into = this.concrete(op[1]);
+        if (isPlain(a) && into.k === "scalar" && program.flat(into)!.leaves[0] === a.flat!.leaves[0] && program.layout(from).size >= 4) return a.pushAll();
+        void own;
+        const slot = this.slot(Math.max(program.layout(from).size, program.layout(into).size), Math.max(program.layout(from).align, program.layout(into).align));
+        this.put(a, slot);
+        return this.give(this.inMemory(into, slot), to);
+      }
+      case "Prefetch": case "SpinLoop": case "Fence": case "Wake": return;
+      case "Offset":
+        a.pushAll(); b.pushAll();
+        return code.op("i64.add");
+      case "Distance":
+        a.pushAll(); b.pushAll();
+        return code.op("i64.sub");
+      case "Addr": case "ExposeProvenance": case "WithExposedProvenance": return a.pushAll();
+      case "WithAddr": return b.pushAll();
+      case "MapPages": {
+        // Pages come zeroed, and are never given back.
+        this.word(operands[0]);
+        this.i32(65535);
+        code.op("i32.add");
+        this.i32(16);
+        code.op("i32.shr_u");
+        code.memoryGrow();
+        const page = this.keep("i32");
+        this.i32(0);
+        code.get(page);
+        this.i32(16);
+        code.op("i32.shl");
+        code.get(page);
+        this.i32(-1);
+        code.op("i32.eq");
+        code.op("select");
+        return code.op("i64.extend_i32_u");
+      }
+      case "UnmapPages": return;
+      // A remap may always be refused, and so may a new thread.
+      case "RemapPages": return code.constant("i64", 0n);
+      case "Spawn": return this.i32(0);
+      // There is one thread, so an atomic access is a plain one.
+      case "AtomicLoad": return this.load(ty, access(ty));
+      case "AtomicStore": return this.put(b, access(b.ty));
+      case "Swap": {
+        const at = access(b.ty);
+        this.load(ty, at);
+        const old = this.keep(program.flat(ty)!.leaves[0]);
+        this.put(b, at);
+        return code.get(old);
+      }
+      case "CompareExchange": {
+        const at = access(ty);
+        const val = program.flat(ty)!.leaves[0];
+        this.load(ty, at);
+        const old = this.keep(val);
+        code.get(old);
+        b.pushAll();
+        code.op(`${val}.eq` as Op);
+        this.if(() => this.put(c, at));
+        return code.get(old);
+      }
+      case "Fetch": {
+        const at = access(ty);
+        const flat = program.flat(ty)!;
+        this.load(ty, at);
+        const old = this.keep(flat.leaves[0]);
+        const changed = this.temp(flat.leaves[0]);
+        this.binary(op[0], ty, this.inLocals(ty, flat, [old]), b);
+        code.set(changed);
+        this.put(this.inLocals(ty, flat, [changed]), at);
+        return code.get(old);
+      }
+      case "Wait":
+        // With no other thread to change the value, a wait without a limit would never end.
+        if (operands.length > 2) return;
+        this.word(operands[0]);
+        code.load("i32", 4, 0);
+        b.pushAll();
+        code.op("i32.eq");
+        return this.if(() => code.op("unreachable"));
+      case "SystemCall": {
+        for (const it of values) {
+          it.flat!.leaves.forEach((leaf, i) => {
+            it.push(i);
+            if (leaf === "i32") code.op(it.ty.scalar[0] === "I" ? "i64.extend_i32_s" : "i64.extend_i32_u");
+          });
+        }
+        const count = values.reduce((n, it) => n + it.flat!.leaves.length, 0);
+        const type: FunctionType = { parameters: Array(count).fill("i64"), results: ["i64"] };
+        return code.call(this.link.import("rattle", `${op[0]}`, type));
+      }
+      case "FunnelShl": case "FunnelShr": {
+        const type = numberOf(a.ty);
+        if (type.kind !== "int" || type.width !== 64 && type.width !== 32) return unsupported("a funnel shift of this type");
+        const { val, width } = type;
+        const [toward, away] = op.k === "FunnelShl" ? ["shl", "shr_u"] : ["shr_u", "shl"];
+        const [first, second] = op.k === "FunnelShl" ? [a, b] : [b, a];
+        first.pushAll(); this.amount(c, val); code.op(`${val}.${toward}` as Op);
+        // In two steps, since a shift by the whole width would do nothing.
+        second.pushAll(); code.constant(val, 1n); code.op(`${val}.${away}` as Op);
+        code.constant(val, BigInt(width - 1)); this.amount(c, val); code.op(`${val}.sub`); code.op(`${val}.${away}` as Op);
+        return code.op(`${val}.or`);
+      }
+    }
+    unsupported(`the intrinsic ${op.k}`);
+  }
+
+  /** Writes an array of copies. */
+  private repeat(value: Value, count: number, to: Address) {
+    const { code } = this;
+    const { size } = this.program.layout(value.ty);
+    if (!count || !size) return;
+    if (size === 1 && value.flat) {
+      this.pushAddress(to);
+      value.pushAll();
+      this.i32(count);
+      return code.memoryFill();
+    }
+    this.pushAddress(to);
+    const at = this.temp("i32"), end = this.temp("i32");
+    code.tee(at);
+    this.i32(count * size);
+    code.op("i32.add");
+    code.set(end);
+    code.open("loop");
+    this.put(value, { push: () => code.get(at), offset: 0 });
+    code.get(at);
+    this.i32(size);
+    code.op("i32.add");
+    code.tee(at);
+    code.get(end);
+    code.op("i32.lt_u");
+    code.bytes.push(0x0d, 0); // br_if 0
+    code.op("end");
+  }
+
+  // ---- Vectors, one lane at a time
+
+  private vector(target: number, op: Node) {
+    const { code, program } = this;
+    const ty = this.typeOf(target);
+    const flat = program.flat(ty);
+    const count = ty.count;
+
+    const build = (lane: (i: number) => void) => {
+      if (flat) {
+        for (let i = 0; i < count; i++) lane(i);
+        return this.setHome(target);
+      }
+      const home = this.homeAddress(target);
+      const to = mentions(op, target) ? this.slotFor(ty) : home;
+      const of = program.flat(ty.of!)!;
+      const { size } = program.layout(ty.of!);
+      for (let i = 0; i < count; i++) {
+        this.scoped(() => {
+          lane(i);
+          const locals = of.leaves.map((it) => this.temp(it));
+          this.setAll(locals);
+          this.put(this.inLocals(ty.of!, of, locals), further(to, i * size));
+        });
+      }
+      if (to !== home) this.copy(home, to, size * count);
+    };
+    /** A lane of a vector, or a scalar that stands for itself. */
+    const laneOf = (o: Node, i: number): Value => {
+      const value = this.value(o);
+      return value.ty.k === "simd" ? this.fieldOf(value, 0, i) : value;
+    };
+    const topBit = (value: Value) => {
+      const type = numberOf(value.ty);
+      value.push(value.flat!.leaves.length - 1);
+      if (type.kind !== "int" || type.width === 1) return;
+      const bits = Math.min(type.width, 64);
+      code.constant(type.val, BigInt(bits - 1));
+      code.op(`${type.val}.shr_u`);
+      if (type.val === "i64") code.op("i32.wrap_i64");
+      this.i32(1);
+      code.op("i32.and");
+    };
+    const isActive = (mask: Node, i: number) => {
+      if (mask.k === "TrueLanes") return laneOf(mask[0], i).pushAll();
+      if (mask.k === "TopBits") return topBit(laneOf(mask[0], i));
+      const value = this.value(mask[0]);
+      if (mask.k === "FirstLanes") {
+        this.i32(i);
+        this.amount(value, "i32");
+        return code.op("i32.lt_u");
+      }
+      const leaf = value.flat!.leaves[0];
+      value.push(i >> 6);
+      code.constant(leaf, BigInt(i & 63));
+      code.op(`${leaf}.shr_u` as Op);
+      if (leaf === "i64") code.op("i32.wrap_i64");
+      this.i32(1);
+      code.op("i32.and");
+    };
+    const lanePointer = (isScattered: boolean, pointer: Node, i: number, size: number): Address => {
+      if (!isScattered) return { push: () => this.word(pointer), offset: i * size };
+      const own = laneOf(pointer, i);
+      return { push: () => { own.pushAll(); code.op("i32.wrap_i64"); }, offset: 0 };
+    };
+
+    switch (op.k) {
+      case "EachLane": case "AllOnesIf":
+        return build((i) => {
+          this.lane = { index: i, count };
+          this.rvalue(op[0], ty.of!, null);
+          this.lane = null;
+          if (op.k !== "AllOnesIf") return;
+          const type = numberOf(ty.of!);
+          const test = this.keep("i32");
+          for (const leaf of program.flat(ty.of!)!.leaves) {
+            code.constant(leaf, 0n);
+            code.get(test);
+            if (leaf === "i64") code.op("i64.extend_i32_u");
+            code.op(`${leaf}.sub` as Op);
+          }
+          if (type.kind === "int") this.wrap(type);
+        });
+      case "LaneIndices":
+        return build((i) => program.flat(ty.of!)!.leaves.forEach((leaf, part) => code.constant(leaf, part ? 0n : BigInt(i))));
+      case "Select":
+        return build((i) => {
+          const yes = laneOf(op[1], i), no = laneOf(op[2], i);
+          yes.flat!.leaves.forEach((_, part) => {
+            yes.push(part);
+            no.push(part);
+            isActive(op[0], i);
+            code.op("select");
+          });
+        });
+      case "Fold": {
+        const start = this.value(op[1]), lanes = this.value(op[2]);
+        const total = start.flat!.leaves.map((it) => this.temp(it));
+        start.pushAll();
+        this.setAll(total);
+        for (let i = 0; i < lanes.ty.count; i++) {
+          this.binary(op[0], start.ty, this.inLocals(start.ty, start.flat!, total), this.fieldOf(lanes, 0, i));
+          this.setAll(total);
+        }
+        total.forEach((it) => code.get(it));
+        return this.setHome(target);
+      }
+      case "GetLane": {
+        const lanes = this.value(op[0]), index = this.value(op[1]);
+        if (op[1].k !== "Copy") {
+          this.fieldOf(lanes, 0, Number(op[1][1])).pushAll();
+          return this.setHome(target);
+        }
+        const slot = lanes.address ?? this.slotFor(lanes.ty);
+        if (!lanes.address) this.put(lanes, slot);
+        this.pushAddress(slot);
+        this.amount(index, "i32");
+        this.i32(program.layout(ty).size);
+        code.op("i32.mul");
+        code.op("i32.add");
+        this.load(ty, this.hold());
+        return this.setHome(target);
+      }
+      case "SetLane":
+        return build((i) => {
+          const old = laneOf(op[0], i), value = this.value(op[2]);
+          old.flat!.leaves.forEach((_, part) => {
+            value.push(part);
+            old.push(part);
+            this.amount(this.value(op[1]), "i32");
+            this.i32(i);
+            code.op("i32.eq");
+            code.op("select");
+          });
+        });
+      case "Shuffle":
+        return build((i) => {
+          const first = this.value(op[0]), from: number = op[2][i];
+          (from < first.ty.count ? this.fieldOf(first, 0, from) : this.fieldOf(this.value(op[1]), 0, from - first.ty.count)).pushAll();
+        });
+      case "ShuffleBy": case "Swizzle": {
+        const [tables, indices] = op.k === "ShuffleBy" ? [[op[0], op[1]], op[2]] : [[op[1]], op[2]];
+        const block: number | null = op.k === "Swizzle" ? op[0] : null;
+        const values = tables.map((it: Node) => this.value(it));
+        const own = program.layout(values[0].ty).size, { size, align } = program.layout(ty.of!);
+        const total = (own / size) * values.length;
+        const slot = this.slot(own * values.length, align);
+        values.forEach((it: Value, i: number) => this.put(it, further(slot, i * own)));
+        const leaf = program.flat(ty.of!)!.leaves[0];
+        return build((i) => {
+          const index = laneOf(indices, i);
+          const start = block ? Math.floor(i / block) * block : 0;
+          const wide = index.flat!.leaves[0] as "i32" | "i64";
+          // An index past the end reads the first entry, and then `select` drops it for a zero.
+          const picked = this.temp("i32"), isInside = this.temp("i32");
+          index.push(0);
+          code.constant(wide, BigInt(block ?? total));
+          code.op(`${wide}.lt_u`);
+          code.set(isInside);
+          this.amount(index, "i32");
+          this.i32(0);
+          code.get(isInside);
+          code.op("select");
+          code.set(picked);
+          this.load(ty.of!, {
+            push: () => {
+              this.pushAddress(further(slot, start * size));
+              code.get(picked);
+              this.i32(size);
+              code.op("i32.mul");
+              code.op("i32.add");
+            },
+            offset: 0,
+          });
+          code.constant(leaf, 0n);
+          code.get(isInside);
+          code.op("select");
+        });
+      }
+      case "ToBools": return build((i) => isActive(op[0], i));
+      case "ToBitmask": {
+        const lanes = this.value(op[0]);
+        code.constant("i64", 0n);
+        for (let i = 0; i < lanes.ty.count; i++) {
+          topBit(this.fieldOf(lanes, 0, i));
+          code.op("i64.extend_i32_u");
+          code.constant("i64", BigInt(i));
+          code.op("i64.shl");
+          code.op("i64.or");
+        }
+        return this.setHome(target);
+      }
+      case "FromArray": case "ToArray": case "Reinterpret": {
+        const value = this.value(op[0]);
+        if (op.k !== "Reinterpret" && flat && value.flat) {
+          value.pushAll();
+          return this.setHome(target);
+        }
+        const { size } = program.layout(ty);
+        const slot = value.address ?? this.slot(size, Math.max(program.layout(value.ty).align, program.layout(ty).align));
+        if (!value.address) this.put(value, slot);
+        if (!flat) return this.copy(this.homeAddress(target), slot, size);
+        this.load(ty, slot);
+        return this.setHome(target);
+      }
+      case "MaskedLoad": case "Gather": {
+        const { size } = program.layout(ty.of!);
+        return build((i) => {
+          const leaves = program.flat(ty.of!)!.leaves.map((it) => this.temp(it));
+          isActive(op[0], i);
+          this.if(() => {
+            this.load(ty.of!, lanePointer(op.k === "Gather", op[1], i, size));
+            this.setAll(leaves);
+          }, () => {
+            laneOf(op[2], i).pushAll();
+            this.setAll(leaves);
+          });
+          leaves.forEach((it) => code.get(it));
+        });
+      }
+      case "MaskedStore": case "Scatter": {
+        const lanes = this.value(op[2]);
+        const { size } = program.layout(lanes.ty.of!);
+        for (let i = 0; i < lanes.ty.count; i++) {
+          isActive(op[0], i);
+          this.if(() => this.put(this.fieldOf(lanes, 0, i), lanePointer(op.k === "Scatter", op[1], i, size)));
+        }
+        return;
+      }
+    }
+    unsupported(`the vector operation ${op.k}`);
   }
 }

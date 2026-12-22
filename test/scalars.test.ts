@@ -5,7 +5,8 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { compile } from "../src/compile.ts";
+import { compile } from "../src/link.ts";
+import { createHost } from "../src/host.js";
 import { buildNative, interpret, mirOf } from "../src/rattle.ts";
 
 const ROOT = join(import.meta.dirname, "..");
@@ -57,7 +58,7 @@ function shown(type: string, v: any): string {
 }
 
 test("wasm gives what native code does", () => {
-  const { exports } = new WebAssembly.Instance(new WebAssembly.Module(compile(mirOf(source))));
+  const { exports } = new WebAssembly.Instance(new WebAssembly.Module(compile(mirOf(source), { exportAll: true }).bytes), { rattle: createHost({ write() {} }).rattle });
   const calls: { name: string; type: string; text: string; got: string }[] = [];
   for (const { name, parameters, result } of functions) {
     for (let i = 0; i < 60; i++) {
