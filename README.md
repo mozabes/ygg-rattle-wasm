@@ -47,6 +47,15 @@ A page's program exports functions with `#[unsafe(no_mangle)] pub extern "C" fn`
 it calls in JS in `unsafe extern "C"`. It also needs a `main`, even an empty one, since that is what
 gives a crate its allocator.
 
+A program of several crates names the others with `--with NAME=ROOT`.
+[ygg-rattle-particle-demo](https://github.com/mozabes/ygg-rattle-particle-demo) is one.
+
+## Proofs
+
+`npm run prove -- FOLDER` runs Rattle's prover on a crate, without Bazel. The folder has `src/`, and
+`specs/` and `proofs/` if it needs them. The crate may only use `core`, whose own proofs aren't
+checked again. The first run takes about half a minute, and later ones a second or two.
+
 ## Good to know
 
 - **No proof covers the wasm.** Rattle's theorem is about its x86 output.
@@ -70,6 +79,7 @@ gives a crate its allocator.
 | `src/link.ts` | The whole module: which functions, statics, tables, imports and exports |
 | `src/wasm.ts` | Writes wasm's binary format |
 | `src/rattle.ts` | Runs the Rattle compiler |
+| `src/prove.ts` | Runs the prover |
 | `src/host.js` | What a program asks its system for, in a page or in Node |
 | `runtime/` | Arithmetic that wasm lacks, in Rattle |
 | `web/` | `ygg_web`, and `gpu.js`, the page's half of it |

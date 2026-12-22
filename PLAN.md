@@ -38,15 +38,16 @@ to another thread. First a compiler, then bindings, then particles with a rule t
 - [x] A triangle, checked in Chrome
 
 ### 4. ygg-rattle-particle-demo
-- [ ] Particles simulated and drawn from Rattle
-- [ ] A page on ygg-ui
-- [ ] Speed measured, and the slow parts of the compiler fixed
+- [x] Particles simulated and drawn from Rattle
+- [x] A page on ygg-ui
+- [x] Speed measured, and the slow parts of the compiler fixed: inlining made a step 3 times faster
 
 ### 5. Proofs
-- [ ] Get Rattle's prover running here
-- [ ] Prove that a particle never leaves the box
+- [x] Get Rattle's prover running here
+- [x] Prove that a particle never leaves the box
 
 ### Later
 - ygg-animation-rattle: a reader and evaluator for `.ygga`, checked against golden frames
 - Contracts on the WebGPU bindings
 - Threads, wasm SIMD
+- Keep more of what is in the stack in memory in wasm locals
