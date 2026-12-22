@@ -1,13 +1,15 @@
 // Runs the Rattle compiler, and keeps the MIR of the libraries that programs use.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, renameSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, renameSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { readMir, type MirFile } from "./mir.ts";
 
 const HOME = resolve(process.env.RATTLE_HOME ?? join(import.meta.dirname, "../../rattle/rattle"));
 export const RATTLE = join(HOME, "build/rattle");
 const BUILD = resolve(import.meta.dirname, "../build");
+/** `ygg_web` is this repo's own, for programs that run in a page. */
+const WEB = join(import.meta.dirname, "../web/src/lib.rt");
 const LIBRARIES = ["core", "os", "access", "heap", "global", "alloc", "std"];
 const LIBRARY_OPTION = ["--library-crates", LIBRARIES.join(",")];
 
@@ -23,20 +25,26 @@ function rattle(...args: string[]) {
 type Step = "interface" | "codegen-interface" | "mir";
 const DEPENDENCIES: Record<string, string[]> = {
   core: [], os: ["core"], access: ["core", "os"], heap: ["core", "access", "os"], global: ["core"],
-  alloc: ["core", "global"], std: ["core", "access", "alloc", "global", "heap", "os"],
+  alloc: ["core", "global"], std: ["core", "access", "alloc", "global", "heap", "os"], ygg_web: ["core", "std"],
 };
-const rootOf = (library: string) => join(HOME, "library", library, "src/lib.rt");
+const rootOf = (library: string) => library === "ygg_web" ? WEB : join(HOME, "library", library, "src/lib.rt");
 
 const imports = (dependencies: string[]) =>
   dependencies.flatMap((it) => [
     "--interface", libraryFile(it, "interface"), "--codegen-interface", libraryFile(it, "codegen-interface"),
   ]);
 
+/** When a library last changed. Rattle's own only change with the compiler. */
+function changed(library: string): number {
+  const own = library === "ygg_web" ? readdirSync(dirname(WEB)).map((it) => statSync(join(dirname(WEB), it)).mtimeMs) : [];
+  return Math.max(statSync(RATTLE).mtimeMs, ...own);
+}
+
 /** A library's file, made again only when the compiler is newer. */
 function libraryFile(library: string, step: Step): string {
   mkdirSync(BUILD, { recursive: true });
   const path = join(BUILD, `${library}.${step}`);
-  if (!existsSync(path) || statSync(path).mtimeMs < statSync(RATTLE).mtimeMs) {
+  if (!existsSync(path) || statSync(path).mtimeMs < changed(library)) {
     rattle(step, ...LIBRARY_OPTION, "--crate-name", library, "--output", path, ...imports(DEPENDENCIES[library]), rootOf(library));
   }
   return path;
@@ -71,6 +79,13 @@ function runtimeFile(): string {
   return path;
 }
 
+/** Whether any of a program's files names the crate. */
+function usesWeb(source: string): boolean {
+  const folder = dirname(source);
+  const files = /^(main|lib)\.r[ts]$/.test(basename(source)) ? readdirSync(folder, { recursive: true, encoding: "utf8" }).map((it) => join(folder, it)) : [source];
+  return files.some((it) => /\.r[ts]$/.test(it) && readFileSync(it, "utf8").includes("ygg_web"));
+}
+
 const read = new Map<string, MirFile>();
 function library(path: string): MirFile {
   let file = read.get(path);
@@ -83,9 +98,10 @@ function library(path: string): MirFile {
  * what an earlier run wrote for the file, so it is only for sources that never change.
  */
 export function mirOf(source: string, name?: string, keep = false): MirFile[] {
+  const libraries = usesWeb(source) ? [...LIBRARIES, "ygg_web"] : LIBRARIES;
   return [
-    ...LIBRARIES.map((it) => library(libraryFile(it, "mir"))), library(runtimeFile()),
-    readMir(readFileSync(mirFile(source, LIBRARIES, name, keep))),
+    ...libraries.map((it) => library(libraryFile(it, "mir"))), library(runtimeFile()),
+    readMir(readFileSync(mirFile(source, libraries, name, keep))),
   ];
 }
 

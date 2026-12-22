@@ -18,23 +18,24 @@ to another thread. First a compiler, then bindings, then particles with a rule t
 ## To do
 
 ### 1. Structs and memory
-- [ ] Layouts, with niches and tags
-- [ ] Structs, tuples, enums and arrays as values
-- [ ] Load, store, places, stack storage, copying and filling memory
-- [ ] Statics and constants
-- [ ] `#![dialect(Rust)]`, with overflow panics
+- [x] Layouts, with niches and tags
+- [x] Structs, tuples, enums and arrays as values
+- [x] Load, store, places, stack storage, copying and filling memory
+- [x] Statics and constants
+- [x] `#![dialect(Rust)]`, with overflow panics
 
 ### 2. Generics and the standard library
-- [ ] Copy generic functions, methods and associated types
-- [ ] Function pointers and `dyn`
-- [ ] 128-bit integers, atomics, SIMD in plain code
-- [ ] Heap, `Vec`, `String`, `println!`
-- [ ] Rattle's own test programs give the same output as native
+- [x] Copy generic functions, methods and associated types
+- [x] Function pointers and `dyn`
+- [x] 128-bit integers, atomics, SIMD in plain code
+- [x] Heap, `Vec`, `String`, `println!`
+- [x] Rattle's own test programs give the output that they should: 734 do, and the rest need
+  threads, files, a network, C code or more than 4 GiB
 
 ### 3. The browser
-- [ ] `extern "C"` as JS imports
-- [ ] WebGPU bindings: a Rattle module and a small JS file
-- [ ] A triangle, checked in Chrome
+- [x] `extern "C"` as JS imports
+- [x] WebGPU bindings: a Rattle module and a small JS file
+- [x] A triangle, checked in Chrome
 
 ### 4. ygg-rattle-particle-demo
 - [ ] Particles simulated and drawn from Rattle

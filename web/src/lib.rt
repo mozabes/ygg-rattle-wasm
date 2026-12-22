@@ -1,0 +1,6 @@
+//! WebGPU, for Rattle that runs in a page. Each call goes straight to the browser's own, through
+//! `gpu.js`, which keeps the real objects. Rattle has a number for each, and dropping it frees it.
+
+#![dialect(Rust)]
+
+pub mod gpu;

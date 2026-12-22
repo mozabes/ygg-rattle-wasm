@@ -1,0 +1,199 @@
+use std::mem::size_of;
+
+mod js {
+    unsafe extern "C" {
+        pub unsafe fn gpu_shader(code: *const u8, size: usize) -> u32;
+        pub safe fn gpu_buffer(size: u32, usage: u32) -> u32;
+        pub unsafe fn gpu_write(buffer: u32, offset: u32, from: *const u8, size: usize);
+        pub unsafe fn gpu_render_pipeline(
+            shader: u32, blend: u32, topology: u32, attributes: *const u32, count: usize,
+        ) -> u32;
+        pub safe fn gpu_compute_pipeline(shader: u32) -> u32;
+        pub unsafe fn gpu_bind_group(pipeline: u32, buffers: *const u32, count: usize) -> u32;
+        pub safe fn gpu_begin(r: f32, g: f32, b: f32, a: f32);
+        pub safe fn gpu_set_pipeline(pipeline: u32);
+        pub safe fn gpu_set_bind_group(group: u32);
+        pub safe fn gpu_set_vertex_buffer(slot: u32, buffer: u32);
+        pub safe fn gpu_draw(vertices: u32, instances: u32);
+        pub safe fn gpu_dispatch(pipeline: u32, group: u32, x: u32, y: u32, z: u32);
+        pub safe fn gpu_end();
+        pub safe fn gpu_free(object: u32);
+        pub safe fn gpu_width() -> u32;
+        pub safe fn gpu_height() -> u32;
+        pub unsafe fn js_log(text: *const u8, size: usize);
+    }
+}
+
+/// Shows a line in the browser's console.
+pub fn log(text: &str) {
+    unsafe { js::js_log(text.as_ptr(), text.len()) }
+}
+
+/// The canvas's size in pixels.
+pub fn size() -> (u32, u32) {
+    (js::gpu_width(), js::gpu_height())
+}
+
+/// An object that JS keeps.
+struct Object(u32);
+
+impl Drop for Object {
+    fn drop(&mut self) {
+        js::gpu_free(self.0);
+    }
+}
+
+/// WGSL. A render shader has `vertex` and `fragment` functions, and a compute shader `compute`.
+pub struct Shader(Object);
+
+impl Shader {
+    pub fn new(code: &str) -> Shader {
+        Shader(Object(unsafe { js::gpu_shader(code.as_ptr(), code.len()) }))
+    }
+}
+
+/// What a buffer is for, with the bits that WebGPU gives them. Any can be written to.
+#[derive(Clone, Copy)]
+pub enum Usage {
+    Vertex,
+    Uniform,
+    Storage,
+    VertexStorage,
+}
+
+pub struct Buffer(Object);
+
+impl Buffer {
+    pub fn new(bytes: usize, usage: Usage) -> Buffer {
+        let bits = match usage {
+            Usage::Vertex => 0x20,
+            Usage::Uniform => 0x40,
+            Usage::Storage => 0x80,
+            Usage::VertexStorage => 0xa0,
+        };
+        Buffer(Object(js::gpu_buffer(bytes as u32, bits)))
+    }
+
+    /// A buffer with room for this many of `T`.
+    pub fn of<T: Copy>(count: usize, usage: Usage) -> Buffer {
+        Buffer::new(count * size_of::<T>(), usage)
+    }
+
+    /// Writes these at the start. WebGPU wants their size to be a multiple of 4 bytes.
+    pub fn write<T: Copy>(&self, items: &[T]) {
+        unsafe { js::gpu_write(self.0.0, 0, items.as_ptr() as *const u8, items.len() * size_of::<T>()) }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Blend {
+    Replace,
+    /// By alpha, over what is there.
+    Over,
+    /// Light on light.
+    Add,
+}
+
+#[derive(Clone, Copy)]
+pub enum Topology {
+    Triangles,
+    TriangleStrip,
+    Lines,
+    Points,
+}
+
+/// One number or vector that the vertex shader reads, at `@location` its place in the list.
+#[derive(Clone, Copy)]
+pub struct Attribute {
+    /// The vertex buffer's slot.
+    pub slot: u32,
+    /// How many `f32`s.
+    pub floats: u32,
+    /// Where it starts, in bytes.
+    pub offset: u32,
+    /// From one vertex or instance to the next, in bytes.
+    pub stride: u32,
+    pub per_instance: bool,
+}
+
+pub struct Pipeline(Object);
+
+impl Pipeline {
+    pub fn render(shader: &Shader, topology: Topology, blend: Blend, attributes: &[Attribute]) -> Pipeline {
+        let mut numbers: Vec<u32> = Vec::new();
+        for it in attributes {
+            numbers.push(it.slot);
+            numbers.push(it.floats);
+            numbers.push(it.offset);
+            numbers.push(it.stride);
+            numbers.push(it.per_instance as u32);
+        }
+        let blend = match blend { Blend::Replace => 0, Blend::Over => 1, Blend::Add => 2 };
+        let topology = match topology {
+            Topology::Triangles => 0,
+            Topology::TriangleStrip => 1,
+            Topology::Lines => 2,
+            Topology::Points => 3,
+        };
+        Pipeline(Object(unsafe {
+            js::gpu_render_pipeline(shader.0.0, blend, topology, numbers.as_ptr(), attributes.len())
+        }))
+    }
+
+    pub fn compute(shader: &Shader) -> Pipeline {
+        Pipeline(Object(js::gpu_compute_pipeline(shader.0.0)))
+    }
+}
+
+/// Buffers for `@group(0)`, at `@binding` their place in the list.
+pub struct BindGroup(Object);
+
+impl BindGroup {
+    pub fn new(pipeline: &Pipeline, buffers: &[&Buffer]) -> BindGroup {
+        let mut numbers: Vec<u32> = Vec::new();
+        for it in buffers {
+            numbers.push(it.0.0);
+        }
+        BindGroup(Object(unsafe { js::gpu_bind_group(pipeline.0.0, numbers.as_ptr(), numbers.len()) }))
+    }
+}
+
+/// Runs a compute shader. This has to be between frames.
+pub fn dispatch(pipeline: &Pipeline, group: &BindGroup, x: u32, y: u32, z: u32) {
+    js::gpu_dispatch(pipeline.0.0, group.0.0, x, y, z);
+}
+
+/// One pass over the canvas. Dropping it sends it to the GPU.
+pub struct Frame {
+    _open: (),
+}
+
+impl Frame {
+    /// Clears the canvas to a color, whose parts go from 0 to 1.
+    pub fn begin(clear: [f32; 4]) -> Frame {
+        js::gpu_begin(clear[0], clear[1], clear[2], clear[3]);
+        Frame { _open: () }
+    }
+
+    pub fn pipeline(&mut self, pipeline: &Pipeline) {
+        js::gpu_set_pipeline(pipeline.0.0);
+    }
+
+    pub fn bind(&mut self, group: &BindGroup) {
+        js::gpu_set_bind_group(group.0.0);
+    }
+
+    pub fn vertices(&mut self, slot: u32, buffer: &Buffer) {
+        js::gpu_set_vertex_buffer(slot, buffer.0.0);
+    }
+
+    pub fn draw(&mut self, vertices: u32, instances: u32) {
+        js::gpu_draw(vertices, instances);
+    }
+}
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        js::gpu_end();
+    }
+}

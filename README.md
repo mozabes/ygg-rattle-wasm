@@ -6,9 +6,11 @@ Rattle itself only targets x86-64 Linux. This reads the MIR that `rattle mir` wr
 into wasm, so it needs no changes to Rattle's compiler. It has no dependencies.
 
 ```sh
-npm run build -- examples/add.rt   # writes build/add.wasm
-npm run mir -- examples/add.rt     # prints the MIR
+npm run start -- FILE.rt            # compiles a program and runs it in Node
+npm run build -- examples/add.rt    # writes build/add.wasm
+npm run mir -- examples/add.rt      # prints the MIR
 npm test
+npm run programs                    # runs Rattle's own test programs
 ```
 
 It needs Node 22.6 or later and a built Rattle compiler at `../rattle/rattle/build/rattle`. Set
@@ -16,21 +18,43 @@ It needs Node 22.6 or later and a built Rattle compiler at `../rattle/rattle/bui
 
 ## What works
 
-Functions of integers up to 64 bits, floats and bools, with loops, `match` and calls. Every
-function in the file that you compile is exported.
+The language, both dialects of it, and the standard library: `Vec`, `String`, maps, `println!`,
+closures, `dyn`, `async`, 128-bit integers and SIMD (as plain code, one lane at a time). Of the
+tests in Rattle's own repo, 734 programs give the output that they should.
 
-Not yet: structs and tuples, memory (references, slices, statics), generics, traits, closures,
-128-bit integers, SIMD and imports from JS. Using one is an error that names the function and what
-it needs.
+What doesn't:
+
+- **Threads.** Starting one fails, as on a system that has run out of them.
+- **Files, sockets and arguments.** Only output, input, the clock and random numbers are there.
+- **More than 4 GiB of memory**, and memory is never given back to the browser.
+
+## Drawing from Rattle
+
+`ygg_web` (in `web/`) has WebGPU for Rattle. Its calls go from wasm to a small JS file and then to
+the browser, all on the page's own thread, and buffers upload straight from wasm's memory.
+
+```rust
+let mut frame = Frame::begin([0.05, 0.05, 0.08, 1.0]);
+frame.pipeline(&scene.pipeline);
+frame.bind(&scene.group);
+frame.draw(3, 1);
+```
+
+`examples/triangle.rt` is a whole program. To see it, build it, run
+`python3 -m http.server 5203` here and open `localhost:5203/examples/triangle.html`.
+
+A page's program exports functions with `#[unsafe(no_mangle)] pub extern "C" fn`, and declares what
+it calls in JS in `unsafe extern "C"`. It also needs a `main`, even an empty one, since that is what
+gives a crate its allocator.
 
 ## Good to know
 
 - **No proof covers the wasm.** Rattle's theorem is about its x86 output.
 - **Plain Rattle has no run-time checks.** Overflow, or an `as` that changes the number, is
   something you prove can't happen. This tool runs no proofs, so there it gives a wrong answer
-  silently. `#![dialect(Rust)]` checks as Rust does, but needs structs, so it mostly doesn't
-  compile yet.
-- **`usize` is 64 bits**, since Rattle fixes that before it writes MIR. JS sees it as a `BigInt`.
+  silently. `#![dialect(Rust)]` checks as Rust does.
+- **`usize` is 64 bits**, since Rattle fixes that before it writes MIR. In `extern "C"` functions
+  it is a plain number in JS, as pointers are.
 - **JS sees a `u32` as signed.** Use `>>> 0`.
 - **MIR's format isn't stable.** The reader follows Rattle's initial release (3237c14).
 
@@ -40,9 +64,15 @@ it needs.
 |---|---|
 | `src/mir.ts` | Reads MIR files |
 | `src/print.ts` | Prints MIR |
-| `src/compile.ts` | MIR to wasm |
+| `src/types.ts` | Types and their layouts, and which code a trait's method is |
+| `src/compile.ts` | One function's MIR to wasm |
+| `src/emit.ts` | Loads, stores and temporary locals |
+| `src/link.ts` | The whole module: which functions, statics, tables, imports and exports |
 | `src/wasm.ts` | Writes wasm's binary format |
 | `src/rattle.ts` | Runs the Rattle compiler |
+| `src/host.js` | What a program asks its system for, in a page or in Node |
+| `runtime/` | Arithmetic that wasm lacks, in Rattle |
+| `web/` | `ygg_web`, and `gpu.js`, the page's half of it |
 
-The test runs each function in `examples/scalars.rt` as wasm, as a native program, and in Rattle's
-interpreter, which stops at undefined behavior.
+`npm test` runs each function in `examples/scalars.rt` as wasm, as a native program, and in
+Rattle's interpreter, which stops at undefined behavior.

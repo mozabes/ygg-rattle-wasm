@@ -66,7 +66,8 @@ export class Linker {
     this.dataEnd = this.stackTop;
     for (const crate of crates) {
       for (const f of crate.functions) if (f.name.startsWith(RUNTIME)) this.runtimeIds.set(f.name.slice(RUNTIME.length), f.id);
-      if (crate.foreign.length) this.readHeaders(crate);
+      // `foreign` lists what a crate imports, and the last one may only export.
+      if (crate.foreign.length || crate === crates[crates.length - 1]) this.readHeaders(crate);
     }
   }
 
@@ -221,7 +222,7 @@ export class Linker {
   /** Writes the function that calls JS. In MIR it calls an id that has no function. */
   callForeign(from: Emitter, fn: Fn, pushArguments: () => void) {
     const { inner, outer, inAddress, outAddress } = this.forJs(fn);
-    const header = this.headers.get(fn.name) ?? unsupported(`a foreign function without a header (${fn.name})`);
+    const header = this.headers.get(fn.name) ?? unsupported(fn.name.startsWith("alloc::alloc::") ? "an allocator, which a crate gets by having a `main`" : `a foreign function without a header (${fn.name})`);
     const locals = inner.parameters.map((it) => from.temp(it));
     pushArguments();
     from.setAll(locals);

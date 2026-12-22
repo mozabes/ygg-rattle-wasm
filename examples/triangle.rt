@@ -1,0 +1,53 @@
+//! A triangle that turns, drawn from Rattle.
+
+#![dialect(Rust)]
+
+use ygg_web::gpu::{self, BindGroup, Blend, Buffer, Frame, Pipeline, Shader, Topology, Usage};
+
+const SHADER: &str = "
+struct View { angle: f32, aspect: f32 }
+@group(0) @binding(0) var<uniform> view: View;
+
+struct Corner { @builtin(position) at: vec4f, @location(0) color: vec3f }
+
+@vertex fn vertex(@builtin(vertex_index) i: u32) -> Corner {
+  let turn = view.angle + f32(i) * 2.0943951;
+  var corner: Corner;
+  corner.at = vec4f(0.7 * sin(turn) / view.aspect, 0.7 * cos(turn), 0.0, 1.0);
+  corner.color = vec3f(f32(i == 0u), f32(i == 1u), f32(i == 2u));
+  return corner;
+}
+
+@fragment fn fragment(corner: Corner) -> @location(0) vec4f {
+  return vec4f(corner.color, 1.0);
+}
+";
+
+pub struct Scene {
+    pipeline: Pipeline,
+    view: Buffer,
+    group: BindGroup,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn start() -> *mut Scene {
+    gpu::log("a triangle from Rattle");
+    let pipeline = Pipeline::render(&Shader::new(SHADER), Topology::Triangles, Blend::Replace, &[]);
+    let view = Buffer::of::<f32>(2, Usage::Uniform);
+    let group = BindGroup::new(&pipeline, &[&view]);
+    Box::into_raw(Box::new(Scene { pipeline, view, group }))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn frame(scene: *mut Scene, seconds: f32) {
+    let scene = unsafe { &*scene };
+    let (width, height) = gpu::size();
+    scene.view.write(&[seconds, width as f32 / height as f32]);
+    let mut frame = Frame::begin([0.05, 0.05, 0.08, 1.0]);
+    frame.pipeline(&scene.pipeline);
+    frame.bind(&scene.group);
+    frame.draw(3, 1);
+}
+
+/// The page calls `start` instead. Having a `main` gives the program its allocator.
+fn main() {}

@@ -1,0 +1,30 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>A triangle from Rattle</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0d0d14 }
+  canvas { display: block; width: 100%; height: 100% }
+</style>
+<canvas></canvas>
+<script type="module">
+  import { load, openGpu } from "../web/gpu.js";
+
+  const canvas = document.querySelector("canvas");
+  const fit = () => {
+    canvas.width = canvas.clientWidth * devicePixelRatio;
+    canvas.height = canvas.clientHeight * devicePixelRatio;
+  };
+  fit();
+  addEventListener("resize", fit);
+  const gpu = await openGpu(canvas);
+  if (!gpu) document.body.textContent = "This browser has no WebGPU.";
+  else {
+    const program = await load(fetch("../build/triangle.wasm"), gpu);
+    const scene = program.start();
+    const draw = (time) => {
+      program.frame(scene, time / 1000);
+      requestAnimationFrame(draw);
+    };
+    requestAnimationFrame(draw);
+  }
+</script>
