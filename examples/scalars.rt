@@ -1,0 +1,160 @@
+// Functions of numbers, which the tests run as wasm, natively and in Rattle's interpreter.
+//
+// In plain Rattle `as` has to keep the number, and arithmetic can't overflow or give a NaN. So
+// these use `casts` wherever an argument may not fit.
+
+/// In the Rust dialect, `as` truncates, rounds or saturates.
+mod casts {
+    #![dialect(Rust)]
+
+    pub fn u8_of(n: i32) -> u8 { n as u8 }
+    pub fn i8_of(n: i32) -> i8 { n as i8 }
+    pub fn i16_of(n: i32) -> i16 { n as i16 }
+    pub fn u32_of(n: i32) -> u32 { n as u32 }
+    pub fn i32_of(n: i64) -> i32 { n as i32 }
+    pub fn u64_of(n: i64) -> u64 { n as u64 }
+    pub fn f32_of(x: f64) -> f32 { x as f32 }
+    pub fn whole_of(x: f64) -> i32 { x as i32 }
+    pub fn float_of(n: i64) -> f64 { n as f64 }
+    pub fn float_of_unsigned(n: u64) -> f64 { n as f64 }
+}
+use casts::*;
+
+pub fn gcd(a: u32, b: u32) -> u32 {
+    let mut a = a;
+    let mut b = b;
+    while b != 0 {
+        let rest = a % b;
+        a = b;
+        b = rest;
+    }
+    a
+}
+
+pub fn fibonacci(n: u32) -> u64 {
+    let n = n % 90;
+    if n < 2 { n as u64 } else { fibonacci_from(n, 0, 1) }
+}
+
+fn fibonacci_from(n: u32, a: u64, b: u64) -> u64 {
+    if n == 0 { a } else { fibonacci_from(n - 1, b, a + b) }
+}
+
+/// Leaves and restarts an outer loop from an inner one.
+pub fn primes_below(n: u32) -> u32 {
+    let n = n % 500;
+    let mut count = 0;
+    let mut candidate = 2;
+    'candidates: loop {
+        if candidate >= n {
+            break 'candidates;
+        }
+        let mut divisor = 2;
+        while divisor * divisor <= candidate {
+            if candidate % divisor == 0 {
+                candidate += 1;
+                continue 'candidates;
+            }
+            divisor += 1;
+        }
+        count += 1;
+        candidate += 1;
+    }
+    count
+}
+
+pub fn classify(n: i32) -> i32 {
+    match n {
+        -1 => 10,
+        0 | 1 => 20,
+        i32::MIN => 30,
+        100 => 40,
+        _ => if n < 0 { 50 } else { 60 },
+    }
+}
+
+pub fn classify_small(n: i32) -> u8 {
+    match i8_of(n) {
+        -128 => 1,
+        -1 => 2,
+        0 => 3,
+        127 => 4,
+        _ => 5,
+    }
+}
+
+pub fn mix_u8(a: i32, b: i32) -> u8 {
+    let a: u8 = u8_of(a);
+    a.wrapping_mul(u8_of(b)).wrapping_sub(77) ^ a << 3
+}
+
+pub fn mix_i8(a: i32, b: i32) -> i8 {
+    let a: i8 = i8_of(a);
+    a.wrapping_mul(i8_of(b)).wrapping_add(100) >> 2
+}
+
+pub fn mix_i16(a: i32, b: i32) -> i16 {
+    let a: i16 = i16_of(a);
+    !a.wrapping_add(i16_of(b))
+}
+
+pub fn mix_u64(a: i64, b: i64) -> u64 {
+    let a: u64 = u64_of(a);
+    let b: u64 = u64_of(b);
+    a.wrapping_mul(b) ^ (a >> (b & 63)) ^ (b << (a & 63))
+}
+
+pub fn hash(a: u32, b: u32) -> u32 {
+    let mut h = a ^ 0x9e37_79b9;
+    h = h.rotate_left(13).wrapping_mul(b | 1);
+    h ^ h >> 16
+}
+
+pub fn shift_signed(a: i64, b: i64) -> i64 {
+    a >> (b & 63) as u32
+}
+
+pub fn widen(a: i32, b: i32) -> i64 {
+    a as i64 * b as i64 + u32_of(a) as i64 - i8_of(b) as i64
+}
+
+pub fn truncate(a: i64) -> i32 {
+    i32_of(a)
+}
+
+pub fn compare(a: i32, b: i32) -> u32 {
+    let x: u32 = u32_of(a);
+    let y: u32 = u32_of(b);
+    (a < b) as u32 | ((x < y) as u32) << 1 | ((a >= b) as u32) << 2 | ((a == b) as u32) << 3
+}
+
+pub fn both(a: i32, b: i32) -> bool {
+    a > 0 && b > 0 || !(a < b)
+}
+
+pub fn polynomial(x: f64, y: f64) -> f64 {
+    (x * x - 2.0 * y) / (y * y + 1.0) + -x
+}
+
+pub fn single(x: f64, y: f64) -> f32 {
+    f32_of(x) * f32_of(y) - 0.1
+}
+
+pub fn saturate(x: f64) -> i32 {
+    whole_of(x)
+}
+
+pub fn from_integers(a: i64, b: i64) -> f64 {
+    float_of(a) / 3.0 + float_of_unsigned(u64_of(b))
+}
+
+pub fn heron(x: f64) -> f64 {
+    let x = if x < 0.0 { -x } else { x };
+    let mut guess = 1.0;
+    let mut step = 0;
+    while step < 20 {
+        guess = (guess + x / guess) / 2.0;
+        step += 1;
+    }
+    guess
+}

@@ -1,0 +1,12 @@
+{
+  "name": "ygg-rattle-wasm",
+  "version": "0.0.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "mir": "node --experimental-strip-types --no-warnings src/cli.ts print",
+    "build": "node --experimental-strip-types --no-warnings src/cli.ts build",
+    "test": "node --experimental-strip-types --no-warnings --test test/*.test.ts"
+  }
+}
