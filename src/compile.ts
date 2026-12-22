@@ -9,7 +9,7 @@
 import { Emitter, further, type Address, type Value } from "./emit.ts";
 import { TABLE, type Linker } from "./link.ts";
 import type { Fn, Node, Place, Ty } from "./mir.ts";
-import { OtherTable, unsupported, type Concrete, type Env } from "./types.ts";
+import { OtherTable, Unsupported, unsupported, type Concrete, type Env } from "./types.ts";
 import type { FunctionType, Op, ValType } from "./wasm.ts";
 
 type Number_ =
@@ -40,6 +40,40 @@ function mentions(node: any, local: number): boolean {
   return Object.values(node).some((it) => typeof it === "object" && mentions(it, local));
 }
 
+const MOST_STATEMENTS = 24, MOST_NESTED = 10, MOST_INLINED = 3000, MOST_ROOM = 128;
+const sizes = new WeakMap<Fn, number>();
+/** How many statements a function has, or `Infinity` if its body can't be put in place of a call. */
+function sizeOf(fn: Fn): number {
+  const count = (body: Node[]): number => body.reduce((sum, s) => {
+    switch (s.k) {
+      // A local that is reused could lose what an earlier turn of a loop left in it.
+      case "Loop": case "WithWitness": case "Label": return Infinity;
+      case "Block": return sum + count(s[0]);
+      case "WithStorage": return sum + 1 + count(s[2]);
+      case "Cond": return sum + 1 + count(s[1]) + count(s[2]);
+      case "Switch": return sum + 1 + s[1].reduce((n: number, it: any) => n + count(it.body), count(s[2]));
+    }
+    return sum + 1;
+  }, 0);
+  let size = sizes.get(fn);
+  if (size === undefined) sizes.set(fn, (size = fn.entry.k === "Start" ? count(fn.body) : Infinity));
+  return size;
+}
+
+type Home = { locals: number[] } | { address: Address };
+/** A function whose body stands in place of a call. */
+type Inlined = {
+  id: string;
+  outer: Inlined | null;
+  depth: number;
+  /** How many wasm labels are around the block that a `Return` leaves. */
+  labels: number;
+  target: Home;
+  /** What is free again after it. Only other inlined functions use those, so that no loop is around. */
+  locals: [ValType, number][];
+  slots: { at: Address; size: number; align: number }[];
+};
+
 export class FunctionCompiler extends Emitter {
   fn: Fn;
   env: Env;
@@ -52,7 +86,11 @@ export class FunctionCompiler extends Emitter {
   private scratch = new Map<Concrete, Address>();
   /** Where each `WithStorage` keeps its value. A coroutine has several copies of some. */
   private storage = new Map<Node, Map<Concrete, Address>>();
-  private homes = new Map<number, { locals: number[] } | { address: Address }>();
+  private homes = new Map<number, Home>();
+  private inlined: Inlined | null = null;
+  private inlinedStatements = 0;
+  private spareLocals: Record<ValType, number[]> = { i32: [], i64: [], f32: [], f64: [] };
+  private spareSlots: Inlined["slots"] = [];
   private assigned = new Set<number>();
   private outPointer = -1;
   /** The wasm labels around this point. `Exit` counts only those of MIR's blocks and loops. */
@@ -119,6 +157,15 @@ export class FunctionCompiler extends Emitter {
   // ---- The frame: the function's part of the stack in memory
 
   private slot(size: number, align: number): Address {
+    if (!this.inlined) return this.newSlot(size, align);
+    // A caller that is deep in a recursion shouldn't hold this too, so it stays a call.
+    if (size > MOST_ROOM) unsupported("too much room to be inlined");
+    const spare = this.spareSlots.findIndex((it) => it.size >= size && it.align >= align && it.size <= 4 * size + 64);
+    const slot = spare < 0 ? { at: this.newSlot(size, align), size, align } : this.spareSlots.splice(spare, 1)[0];
+    this.inlined.slots.push(slot);
+    return slot.at;
+  }
+  private newSlot(size: number, align: number): Address {
     if (this.frame < 0) {
       this.frame = this.newLocal("i32");
       this.oldTop = this.newLocal("i32");
@@ -153,10 +200,16 @@ export class FunctionCompiler extends Emitter {
     if (!home) {
       const ty = this.typeOf(local);
       const flat = this.program.flat(ty);
-      home = flat ? { locals: flat.leaves.map((it) => this.newLocal(it)) } : { address: this.slotFor(ty) };
+      home = flat ? { locals: flat.leaves.map((it) => this.homeLocal(it)) } : { address: this.slotFor(ty) };
       this.homes.set(local, home);
     }
     return home;
+  }
+  private homeLocal(type: ValType): number {
+    if (!this.inlined) return this.newLocal(type);
+    const local = this.spareLocals[type].pop() ?? this.newLocal(type);
+    this.inlined.locals.push([type, local]);
+    return local;
   }
   private homeAddress(local: number): Address {
     return (this.home(local) as { address: Address }).address;
@@ -362,6 +415,15 @@ export class FunctionCompiler extends Emitter {
       case "Exit": return code.br(this.depthOf(s[0]));
       case "Return": {
         const value = this.value(s[0]);
+        if (this.inlined) {
+          const { target, labels } = this.inlined;
+          if ("address" in target) this.copy(target.address, value.address!, this.program.layout(value.ty).size);
+          else {
+            value.pushAll();
+            this.setAll(target.locals);
+          }
+          return code.br(this.labels.length - labels - 1);
+        }
         if (value.flat) value.pushAll();
         else this.copy({ push: () => code.get(this.outPointer), offset: 0 }, value.address!, this.program.layout(value.ty).size);
         // Whether there is a frame isn't known until the end.
@@ -553,11 +615,64 @@ export class FunctionCompiler extends Emitter {
   }
   private callKnown(target: number, id: string, generics: Concrete[], args: Node[]) {
     if (this.opened) this.link.checkCall(id, generics, args.map((it) => this.value(it).ty), this.typeOf(target));
+    if (this.inline(target, id, generics, args)) return;
     const flat = this.program.flat(this.typeOf(target));
     if (!flat) this.pushAddress(this.homeAddress(target));
     for (const it of args) this.operand(it);
     this.code.call(this.link.function(id, generics));
     if (flat) this.setHome(target);
+  }
+
+  /** Puts a small function's body in place of a call to it, and returns whether it did. */
+  private inline(target: number, id: string, generics: Concrete[], args: Node[]): boolean {
+    const { code, program } = this;
+    const fn = program.functions.get(id)?.get();
+    const size = fn ? sizeOf(fn) : Infinity;
+    const outer = this.inlined;
+    if (!fn || size > MOST_STATEMENTS || this.lane || this.inlinedStatements + size > MOST_INLINED) return false;
+    if ((outer?.depth ?? 0) >= MOST_NESTED) return false;
+    for (let it = outer; it; it = it.outer) if (it.id === id) return false;
+
+    // All that belongs to the caller is found first, since afterward `home` is about the new body.
+    const { fn: ownFn, env, types, termCount, scratch, storage, homes, assigned } = this;
+    const saved = { fn: ownFn, env, types, termCount, scratch, storage, homes, assigned, inlined: outer, inlinedStatements: this.inlinedStatements };
+    const place = this.home(target);
+    const given = args.map((it) => this.value(it));
+    const from = code.mark(), labels = this.labels.length;
+    const inlined: Inlined = { id, outer, depth: (outer?.depth ?? 0) + 1, labels, target: place, locals: [], slots: [] };
+    const release = () => {
+      for (const [type, local] of inlined.locals) this.spareLocals[type].push(local);
+      this.spareSlots.push(...inlined.slots);
+    };
+    Object.assign(this, {
+      fn, env: program.env(fn.generics.terms, generics), types: [...fn.parameters, ...fn.variables],
+      termCount: fn.generics.parameterCount + fn.generics.terms.length,
+      scratch: new Map(), storage: new Map(), homes: new Map(), assigned: new Set(), inlined, inlinedStatements: this.inlinedStatements + size,
+    });
+    try {
+      this.findAssigned(fn.body);
+      given.forEach((value, i) => {
+        const own = args[i].k === "Copy" ? homes.get(args[i][0]) : null;
+        // The caller changes nothing meanwhile, so what the body only reads can stay where it is.
+        if (!this.assigned.has(i) && own) return this.homes.set(i, own);
+        if (value.flat) {
+          value.pushAll();
+          this.setHome(i);
+        } else this.copy(this.homeAddress(i), value.address!, program.layout(value.ty).size);
+      });
+      this.nested("block", false, () => this.body(fn.body));
+      saved.inlinedStatements = this.inlinedStatements;
+      return true;
+    } catch (error) {
+      // A call to it says what it lacks, and only stops the program if it is reached.
+      if (!(error instanceof Unsupported)) throw error;
+      code.backTo(from);
+      this.labels.length = labels;
+      return false;
+    } finally {
+      Object.assign(this, saved);
+      release();
+    }
   }
 
   private bulk(target: number, op: string, [a, b, size]: Node[]) {
