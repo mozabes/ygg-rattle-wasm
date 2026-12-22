@@ -5,13 +5,18 @@ import { printFn } from "./print.ts";
 import { run } from "./run.ts";
 import { crateName, mirOf } from "./rattle.ts";
 
-const [command, source, output] = process.argv.slice(2).filter((it) => !it.startsWith("--"));
+/** `--with NAME=ROOT` names another crate that the program uses. */
+const others = process.argv.flatMap((it, i, all) => (all[i - 1] === "--with" ? [it] : [])).map((it) => {
+  const [name, root] = it.split("=");
+  return { name, root };
+});
+const [command, source, output] = process.argv.slice(2).filter((it, i, all) => !it.startsWith("--") && all[i - 1] !== "--with");
 if (!["build", "print", "run"].includes(command) || !source) {
-  console.error("usage: npm run build -- FILE.rt [OUTPUT.wasm]\n       npm run mir -- FILE.rt\n       npm run start -- FILE.rt");
+  console.error("usage: npm run build -- FILE.rt [OUTPUT.wasm] [--with NAME=ROOT]\n       npm run mir -- FILE.rt\n       npm run start -- FILE.rt");
   process.exit(2);
 }
 try {
-  const crates = mirOf(source);
+  const crates = mirOf(source, undefined, false, others);
   if (command === "print") {
     const names = new Map(crates.flatMap((c) => [...c.functions, ...c.declarations]).map((it) => [it.id, it.name]));
     for (const f of crates[crates.length - 1].functions) console.log(printFn(f.get(), (id) => names.get(id) ?? id) + "\n");

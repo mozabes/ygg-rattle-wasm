@@ -5,7 +5,7 @@ import { existsSync, renameSync, mkdirSync, readdirSync, readFileSync, statSync 
 import { basename, dirname, join, resolve } from "node:path";
 import { readMir, type MirFile } from "./mir.ts";
 
-const HOME = resolve(process.env.RATTLE_HOME ?? join(import.meta.dirname, "../../rattle/rattle"));
+export const HOME = resolve(process.env.RATTLE_HOME ?? join(import.meta.dirname, "../../rattle/rattle"));
 export const RATTLE = join(HOME, "build/rattle");
 const BUILD = resolve(import.meta.dirname, "../build");
 /** `ygg_web` is this repo's own, for programs that run in a page. */
@@ -41,7 +41,7 @@ function changed(library: string): number {
 }
 
 /** A library's file, made again only when the compiler is newer. */
-function libraryFile(library: string, step: Step): string {
+export function libraryFile(library: string, step: Step): string {
   mkdirSync(BUILD, { recursive: true });
   const path = join(BUILD, `${library}.${step}`);
   if (!existsSync(path) || statSync(path).mtimeMs < changed(library)) {
@@ -50,14 +50,26 @@ function libraryFile(library: string, step: Step): string {
   return path;
 }
 
-function mirFile(source: string, dependencies: string[], name = crateName(source), keep = false): string {
+/** A crate of the program's own, which may use the standard library. */
+export type Crate = { name: string; root: string };
+
+/** Writes what a program needs of one of its other crates, and returns the options that name it. */
+function crateImports({ name, root }: Crate): string[] {
+  const path = (step: Step) => join(BUILD, `${name}.crate.${step}`);
+  for (const step of ["interface", "codegen-interface"] as const) {
+    rattle(step, ...LIBRARY_OPTION, "--crate-name", name, "--output", path(step), ...imports(LIBRARIES), root);
+  }
+  return ["--interface", path("interface"), "--codegen-interface", path("codegen-interface")];
+}
+
+function mirFile(source: string, dependencies: string[], name = crateName(source), keep = false, others: string[] = []): string {
   // Two programs can have one name, so a program's file is named after its whole path.
   const output = join(BUILD, `${name}-${createHash("sha256").update(resolve(source)).digest("hex").slice(0, 8)}.mir`);
   if (keep && existsSync(output) && statSync(output).mtimeMs > statSync(RATTLE).mtimeMs) return output;
   mkdirSync(BUILD, { recursive: true });
   // It gets its real name when it is whole, so that a run that is stopped leaves no broken file.
   const partial = `${output}.${process.pid}`;
-  rattle("mir", ...LIBRARY_OPTION, "--crate-name", name, "--output", partial, ...imports(dependencies), source);
+  rattle("mir", ...LIBRARY_OPTION, "--crate-name", name, "--output", partial, ...imports(dependencies), ...others, source);
   renameSync(partial, output);
   return output;
 }
@@ -97,11 +109,13 @@ function library(path: string): MirFile {
  * The MIR of the standard library, of the compiler's runtime, and then of this file. `keep` uses
  * what an earlier run wrote for the file, so it is only for sources that never change.
  */
-export function mirOf(source: string, name?: string, keep = false): MirFile[] {
+export function mirOf(source: string, name?: string, keep = false, crates: Crate[] = []): MirFile[] {
+  mkdirSync(BUILD, { recursive: true });
   const libraries = usesWeb(source) ? [...LIBRARIES, "ygg_web"] : LIBRARIES;
   return [
     ...libraries.map((it) => library(libraryFile(it, "mir"))), library(runtimeFile()),
-    readMir(readFileSync(mirFile(source, libraries, name, keep))),
+    ...crates.map((it) => readMir(readFileSync(mirFile(it.root, LIBRARIES, it.name)))),
+    readMir(readFileSync(mirFile(source, libraries, name, keep, crates.flatMap(crateImports)))),
   ];
 }
 

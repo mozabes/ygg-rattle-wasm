@@ -9,6 +9,7 @@
     "build": "node --experimental-strip-types --no-warnings src/cli.ts build",
     "start": "node --experimental-strip-types --no-warnings src/cli.ts run",
     "programs": "node --experimental-strip-types --no-warnings test/rattle-programs.ts",
+    "prove": "node --experimental-strip-types --no-warnings src/prove.ts",
     "test": "node --experimental-strip-types --no-warnings --test test/*.test.ts"
   }
 }

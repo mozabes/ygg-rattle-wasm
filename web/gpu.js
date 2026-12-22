@@ -2,7 +2,7 @@
 // straight from wasm, on the page's own thread.
 import { createHost } from "../src/host.js";
 
-const FORMATS = { 1: "float32", 2: "float32x2", 3: "float32x3", 4: "float32x4" };
+const FORMATS = { 1: "float32", 2: "float32x2", 3: "float32x3", 4: "float32x4", 5: "sint32", 6: "sint32x2", 7: "sint32x3", 8: "sint32x4" };
 const TOPOLOGIES = ["triangle-list", "triangle-strip", "line-list", "point-list"];
 const BLENDS = [
   undefined,
@@ -48,9 +48,9 @@ export function gpuImports({ canvas, context, device, format }, memory) {
       const buffers = [];
       const numbers = words(attributes, 5 * count);
       for (let i = 0; i < count; i++) {
-        const [slot, floats, offset, stride, perInstance] = numbers.subarray(5 * i, 5 * i + 5);
+        const [slot, kind, offset, stride, perInstance] = numbers.subarray(5 * i, 5 * i + 5);
         buffers[slot] ??= { arrayStride: stride, stepMode: perInstance ? "instance" : "vertex", attributes: [] };
-        buffers[slot].attributes.push({ shaderLocation: i, offset, format: FORMATS[floats] });
+        buffers[slot].attributes.push({ shaderLocation: i, offset, format: FORMATS[kind] });
       }
       const module = objects[shader];
       return keep(device.createRenderPipeline({

@@ -107,8 +107,9 @@ pub enum Topology {
 pub struct Attribute {
     /// The vertex buffer's slot.
     pub slot: u32,
-    /// How many `f32`s.
-    pub floats: u32,
+    /// How many numbers, and whether they are `i32`s in place of `f32`s.
+    pub count: u32,
+    pub integers: bool,
     /// Where it starts, in bytes.
     pub offset: u32,
     /// From one vertex or instance to the next, in bytes.
@@ -123,7 +124,7 @@ impl Pipeline {
         let mut numbers: Vec<u32> = Vec::new();
         for it in attributes {
             numbers.push(it.slot);
-            numbers.push(it.floats);
+            numbers.push(if it.integers { it.count + 4 } else { it.count });
             numbers.push(it.offset);
             numbers.push(it.stride);
             numbers.push(it.per_instance as u32);
