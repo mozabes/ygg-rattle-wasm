@@ -20,6 +20,21 @@ mod js {
         pub safe fn gpu_free(object: u32);
         pub safe fn gpu_width() -> u32;
         pub safe fn gpu_height() -> u32;
+        pub unsafe fn gpu_layout(kinds: *const u32, count: usize) -> u32;
+        pub unsafe fn gpu_pipeline(
+            shader: u32, entry: *const u8, entry_size: usize, layout: u32, numbers: *const u32, count: usize,
+        ) -> u32;
+        pub unsafe fn gpu_bind_group_of(layout: u32, items: *const u32, count: usize) -> u32;
+        pub safe fn gpu_texture(width: u32, height: u32, format: u32, samples: u32) -> u32;
+        pub unsafe fn gpu_write_texture(texture: u32, width: u32, height: u32, from: *const u8, size: usize);
+        pub safe fn gpu_sampler(smooth: bool) -> u32;
+        pub safe fn gpu_open();
+        pub safe fn gpu_pass(target: u32, resolve: u32, clear: bool, r: f32, g: f32, b: f32, a: f32, stencil: u32);
+        pub safe fn gpu_pass_end();
+        pub safe fn gpu_copy(from: u32, to: u32, width: u32, height: u32);
+        pub safe fn gpu_submit();
+        pub safe fn gpu_draw_from(vertices: u32, first: u32);
+        pub safe fn gpu_set_bind_group_at(group: u32, offset: u32);
         pub unsafe fn js_log(text: *const u8, size: usize);
     }
 }
@@ -117,18 +132,22 @@ pub struct Attribute {
     pub per_instance: bool,
 }
 
+fn push_attributes(numbers: &mut Vec<u32>, attributes: &[Attribute]) {
+    for it in attributes {
+        numbers.push(it.slot);
+        numbers.push(if it.integers { it.count + 4 } else { it.count });
+        numbers.push(it.offset);
+        numbers.push(it.stride);
+        numbers.push(it.per_instance as u32);
+    }
+}
+
 pub struct Pipeline(Object);
 
 impl Pipeline {
     pub fn render(shader: &Shader, topology: Topology, blend: Blend, attributes: &[Attribute]) -> Pipeline {
         let mut numbers: Vec<u32> = Vec::new();
-        for it in attributes {
-            numbers.push(it.slot);
-            numbers.push(if it.integers { it.count + 4 } else { it.count });
-            numbers.push(it.offset);
-            numbers.push(it.stride);
-            numbers.push(it.per_instance as u32);
-        }
+        push_attributes(&mut numbers, attributes);
         let blend = match blend { Blend::Replace => 0, Blend::Over => 1, Blend::Add => 2 };
         let topology = match topology {
             Topology::Triangles => 0,
@@ -159,21 +178,260 @@ impl BindGroup {
     }
 }
 
+/// What the pixels of a texture are.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Format {
+    /// The same as the canvas.
+    Canvas,
+    Rgba8,
+    /// Only for `Target::stencil`.
+    Stencil8,
+}
+
+impl Format {
+    fn number(self) -> u32 {
+        match self { Format::Canvas => 0, Format::Rgba8 => 1, Format::Stencil8 => 2 }
+    }
+}
+
+/// A picture that the GPU keeps. One with more than one sample can only be drawn to.
+pub struct Texture {
+    object: Object,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Texture {
+    pub fn new(width: u32, height: u32, format: Format, samples: u32) -> Texture {
+        Texture { object: Object(js::gpu_texture(width, height, format.number(), samples)), width, height }
+    }
+
+    /// Takes over a texture that JS made with `gpu.addTexture`, by its number.
+    pub fn from_js(number: u32, width: u32, height: u32) -> Texture {
+        Texture { object: Object(number), width, height }
+    }
+
+    /// Writes the first rows. Each row has the texture's width, with 4 bytes for a pixel.
+    pub fn write(&self, pixels: &[u8]) {
+        let rows = pixels.len() as u32 / (4 * self.width);
+        unsafe { js::gpu_write_texture(self.object.0, self.width, rows, pixels.as_ptr(), pixels.len()) }
+    }
+}
+
+pub struct Sampler(Object);
+
+impl Sampler {
+    /// `smooth` mixes the nearest pixels.
+    pub fn new(smooth: bool) -> Sampler {
+        Sampler(Object(js::gpu_sampler(smooth)))
+    }
+}
+
+/// What a shader finds at one `@binding` of `@group(0)`.
+#[derive(Clone, Copy)]
+pub enum Binding {
+    Uniform,
+    /// A part of a uniform buffer with this many bytes. `Pass::bind_at` says where it starts.
+    UniformAt(u32),
+    Storage,
+    Sampler,
+    Texture,
+    /// A texture that is only read with `textureLoad`.
+    TextureLoad,
+}
+
+/// What a shader's bindings are, so that several pipelines can share a group.
+pub struct Layout(Object);
+
+impl Layout {
+    pub fn new(bindings: &[Binding]) -> Layout {
+        let mut numbers: Vec<u32> = Vec::new();
+        for it in bindings {
+            let (kind, size) = match *it {
+                Binding::Uniform => (0, 0),
+                Binding::UniformAt(size) => (1, size),
+                Binding::Storage => (2, 0),
+                Binding::Sampler => (3, 0),
+                Binding::Texture => (4, 0),
+                Binding::TextureLoad => (5, 0),
+            };
+            numbers.push(kind);
+            numbers.push(size);
+        }
+        Layout(Object(unsafe { js::gpu_layout(numbers.as_ptr(), bindings.len()) }))
+    }
+}
+
+/// Something for a bind group.
+pub enum Item<'a> {
+    Buffer(&'a Buffer),
+    /// This many bytes of a buffer, for `Binding::UniformAt`.
+    Part(&'a Buffer, u32),
+    Sampler(&'a Sampler),
+    Texture(&'a Texture),
+}
+
+impl BindGroup {
+    pub fn of(layout: &Layout, items: &[Item]) -> BindGroup {
+        let mut numbers: Vec<u32> = Vec::new();
+        for it in items {
+            let (object, size) = match it {
+                Item::Buffer(it) => (it.0.0, 0),
+                Item::Part(it, size) => (it.0.0, *size),
+                Item::Sampler(it) => (it.0.0, 0),
+                Item::Texture(it) => (it.object.0, 0),
+            };
+            numbers.push(object);
+            numbers.push(size);
+        }
+        BindGroup(Object(unsafe { js::gpu_bind_group_of(layout.0.0, numbers.as_ptr(), items.len()) }))
+    }
+}
+
+/// How much of what is drawn, and of what is there, goes into the result.
+#[derive(Clone, Copy)]
+pub enum Factor {
+    Zero,
+    One,
+    SourceAlpha,
+    OneMinusSourceAlpha,
+    TargetAlpha,
+    OneMinusTargetAlpha,
+}
+
+impl Factor {
+    fn number(self) -> u32 {
+        match self {
+            Factor::Zero => 0,
+            Factor::One => 1,
+            Factor::SourceAlpha => 2,
+            Factor::OneMinusSourceAlpha => 3,
+            Factor::TargetAlpha => 4,
+            Factor::OneMinusTargetAlpha => 5,
+        }
+    }
+}
+
+/// What happens to the stencil where a triangle covers it.
+#[derive(Clone, Copy)]
+pub enum Stencil {
+    /// Every pixel is drawn, and the stencil stays the same.
+    Keep,
+    /// One more for a triangle that faces the viewer, and one less for one that faces away.
+    Count,
+    Invert,
+    /// Draws where these bits aren't all 0, and sets them to 0.
+    Take(u32),
+}
+
+/// A pipeline's options. A vertex shader is called `vertex`.
+#[derive(Clone, Copy)]
+pub struct Options<'a> {
+    pub fragment: &'a str,
+    pub format: Format,
+    pub samples: u32,
+    /// `(source, target)`, and `None` replaces what is there.
+    pub blend: Option<(Factor, Factor)>,
+    /// Off for a pass that only changes the stencil.
+    pub writes_color: bool,
+    /// `None` if the pass has no stencil.
+    pub stencil: Option<Stencil>,
+}
+
+impl Pipeline {
+    pub fn with(shader: &Shader, layout: &Layout, attributes: &[Attribute], options: Options) -> Pipeline {
+        let mut numbers: Vec<u32> = Vec::new();
+        numbers.push(options.format.number());
+        numbers.push(options.samples);
+        let (blends, source, target) = match options.blend {
+            Some((source, target)) => (1, source.number(), target.number()),
+            None => (0, 0, 0),
+        };
+        numbers.push(blends);
+        numbers.push(source);
+        numbers.push(target);
+        numbers.push(options.writes_color as u32);
+        let (stencil, mask) = match options.stencil {
+            None => (0, 0),
+            Some(Stencil::Keep) => (1, 0xff),
+            Some(Stencil::Count) => (2, 0xff),
+            Some(Stencil::Invert) => (3, 0xff),
+            Some(Stencil::Take(mask)) => (4, mask),
+        };
+        numbers.push(stencil);
+        numbers.push(mask);
+        push_attributes(&mut numbers, attributes);
+        let entry = options.fragment;
+        Pipeline(Object(unsafe {
+            js::gpu_pipeline(shader.0.0, entry.as_ptr(), entry.len(), layout.0.0, numbers.as_ptr(), attributes.len())
+        }))
+    }
+}
+
 /// Runs a compute shader. This has to be between frames.
 pub fn dispatch(pipeline: &Pipeline, group: &BindGroup, x: u32, y: u32, z: u32) {
     js::gpu_dispatch(pipeline.0.0, group.0.0, x, y, z);
 }
 
-/// One pass over the canvas. Dropping it sends it to the GPU.
-pub struct Frame {
+/// What a pass draws to.
+#[derive(Clone, Copy)]
+pub struct Target<'a> {
+    /// `None` is the canvas.
+    pub color: Option<&'a Texture>,
+    /// Where the samples of `color` are mixed into one.
+    pub resolve: Option<&'a Texture>,
+    /// `None` keeps what is there.
+    pub clear: Option<[f32; 4]>,
+    /// It starts each pass at 0, and isn't kept.
+    pub stencil: Option<&'a Texture>,
+}
+
+/// Several passes that go to the GPU together. There can be one of these at a time.
+pub struct Commands {
     _open: (),
 }
 
-impl Frame {
+impl Commands {
+    pub fn begin() -> Commands {
+        js::gpu_open();
+        Commands { _open: () }
+    }
+
+    /// The pass ends when it is dropped, which has to be before the next one.
+    pub fn pass(&mut self, target: Target) -> Pass {
+        let number = |it: Option<&Texture>| match it { Some(it) => it.object.0, None => 0 };
+        let color = target.clear.unwrap_or([0.0; 4]);
+        js::gpu_pass(
+            number(target.color), number(target.resolve), target.clear.is_some(),
+            color[0], color[1], color[2], color[3], number(target.stencil),
+        );
+        Pass { whole: false }
+    }
+
+    /// Copies the pixels of one texture to another of the same size.
+    pub fn copy(&mut self, from: &Texture, to: &Texture) {
+        js::gpu_copy(from.object.0, to.object.0, from.width, from.height);
+    }
+
+    pub fn submit(self) {
+        js::gpu_submit();
+    }
+}
+
+/// A frame of one pass.
+pub type Frame = Pass;
+
+/// One pass over the canvas or a texture. Dropping it ends it.
+pub struct Pass {
+    /// Whether it is all of a frame, and so goes to the GPU by itself.
+    whole: bool,
+}
+
+impl Pass {
     /// Clears the canvas to a color, whose parts go from 0 to 1.
-    pub fn begin(clear: [f32; 4]) -> Frame {
+    pub fn begin(clear: [f32; 4]) -> Pass {
         js::gpu_begin(clear[0], clear[1], clear[2], clear[3]);
-        Frame { _open: () }
+        Pass { whole: true }
     }
 
     pub fn pipeline(&mut self, pipeline: &Pipeline) {
@@ -184,6 +442,11 @@ impl Frame {
         js::gpu_set_bind_group(group.0.0);
     }
 
+    /// Binds a group whose `Binding::UniformAt` starts this many bytes into its buffer, a multiple of 256.
+    pub fn bind_at(&mut self, group: &BindGroup, offset: u32) {
+        js::gpu_set_bind_group_at(group.0.0, offset);
+    }
+
     pub fn vertices(&mut self, slot: u32, buffer: &Buffer) {
         js::gpu_set_vertex_buffer(slot, buffer.0.0);
     }
@@ -191,10 +454,15 @@ impl Frame {
     pub fn draw(&mut self, vertices: u32, instances: u32) {
         js::gpu_draw(vertices, instances);
     }
+
+    /// Draws some of the vertices, once.
+    pub fn draw_from(&mut self, first: u32, vertices: u32) {
+        js::gpu_draw_from(vertices, first);
+    }
 }
 
-impl Drop for Frame {
+impl Drop for Pass {
     fn drop(&mut self) {
-        js::gpu_end();
+        if self.whole { js::gpu_end() } else { js::gpu_pass_end() }
     }
 }

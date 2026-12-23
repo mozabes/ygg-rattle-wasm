@@ -10,6 +10,31 @@ const BLENDS = [
   { color: { srcFactor: "src-alpha", dstFactor: "one" }, alpha: { srcFactor: "one", dstFactor: "one" } },
 ];
 const COPY_DST = 8;
+const FACTORS = ["zero", "one", "src-alpha", "one-minus-src-alpha", "dst-alpha", "one-minus-dst-alpha"];
+const TEXTURE = { read: 1 | 2 | 4 | 16, drawn: 16 }; // copied from and to, bound, and drawn to
+
+/** What the stencil does, by the number that `gpu.rt` gives it. */
+function stencilState(kind, mask) {
+  const faces = (front, back = front) => ({ format: "stencil8", stencilFront: front, stencilBack: back, stencilReadMask: mask, stencilWriteMask: 0xff });
+  return [
+    undefined,
+    faces({}),
+    faces({ passOp: "increment-wrap" }, { passOp: "decrement-wrap" }),
+    faces({ passOp: "invert" }),
+    faces({ compare: "not-equal", passOp: "zero" }),
+  ][kind];
+}
+
+/** Turns the numbers of `push_attributes` into vertex buffers. */
+function vertexBuffers(numbers, count) {
+  const buffers = [];
+  for (let i = 0; i < count; i++) {
+    const [slot, kind, offset, stride, perInstance] = numbers.subarray(5 * i, 5 * i + 5);
+    buffers[slot] ??= { arrayStride: stride, stepMode: perInstance ? "instance" : "vertex", attributes: [] };
+    buffers[slot].attributes.push({ shaderLocation: i, offset, format: FORMATS[kind] });
+  }
+  return buffers;
+}
 
 /** Gets the GPU ready to draw to a canvas. `null` means that the browser has no WebGPU. */
 export async function openGpu(canvas) {
@@ -23,7 +48,8 @@ export async function openGpu(canvas) {
 }
 
 /** The functions that `gpu.rt` declares. `memory` gives the program's memory. */
-export function gpuImports({ canvas, context, device, format }, memory) {
+export function gpuImports(gpu, memory) {
+  const { canvas, context, device, format } = gpu;
   // Wasm's memory is a new buffer each time it grows, so this is looked up at each use.
   const bytes = (at, size) => new Uint8Array(memory().buffer, at, size);
   const words = (at, count) => new Uint32Array(memory().buffer.slice(at, at + 4 * count));
@@ -36,6 +62,19 @@ export function gpuImports({ canvas, context, device, format }, memory) {
     return number;
   };
   let encoder = null, pass = null;
+  const formats = [format, "rgba8unorm", "stencil8"];
+  const view = (number) => (number ? objects[number].view : context.getCurrentTexture().createView());
+  // A texture that an unsent pass uses can't be destroyed until it is sent.
+  const unused = [];
+  const destroyUnused = () => unused.splice(0).forEach((it) => it.texture.destroy());
+  const keepTexture = (texture) => keep({ texture, view: texture.createView() });
+
+  /** Keeps an image, canvas or video frame as a texture, and gives the number for `Texture::from_js`. */
+  gpu.addTexture = (source, width, height) => {
+    const texture = device.createTexture({ size: [width, height], format: "rgba8unorm", usage: TEXTURE.read });
+    device.queue.copyExternalImageToTexture({ source }, { texture, premultipliedAlpha: true }, [width, height]);
+    return keepTexture(texture);
+  };
 
   return {
     js_log: (at, size) => console.log(text(at, size)),
@@ -45,13 +84,7 @@ export function gpuImports({ canvas, context, device, format }, memory) {
     gpu_buffer: (size, usage) => keep(device.createBuffer({ size: Math.ceil(size / 16) * 16, usage: usage | COPY_DST })),
     gpu_write: (buffer, offset, from, size) => device.queue.writeBuffer(objects[buffer], offset, memory().buffer, from, size),
     gpu_render_pipeline(shader, blend, topology, attributes, count) {
-      const buffers = [];
-      const numbers = words(attributes, 5 * count);
-      for (let i = 0; i < count; i++) {
-        const [slot, kind, offset, stride, perInstance] = numbers.subarray(5 * i, 5 * i + 5);
-        buffers[slot] ??= { arrayStride: stride, stepMode: perInstance ? "instance" : "vertex", attributes: [] };
-        buffers[slot].attributes.push({ shaderLocation: i, offset, format: FORMATS[kind] });
-      }
+      const buffers = vertexBuffers(words(attributes, 5 * count), count);
       const module = objects[shader];
       return keep(device.createRenderPipeline({
         layout: "auto",
@@ -91,7 +124,86 @@ export function gpuImports({ canvas, context, device, format }, memory) {
       device.queue.submit([encoder.finish()]);
       encoder = pass = null;
     },
+    gpu_layout(kinds, count) {
+      const numbers = words(kinds, 2 * count);
+      const both = GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT;
+      const entries = Array.from({ length: count }, (_, binding) => {
+        const [kind, minBindingSize] = numbers.subarray(2 * binding);
+        const what = [
+          { buffer: { type: "uniform" } },
+          { buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize } },
+          { buffer: { type: "read-only-storage" } },
+          { sampler: {} },
+          { texture: {} },
+          { texture: { sampleType: "unfilterable-float" } },
+        ][kind];
+        return { binding, visibility: kind < 3 ? both : GPUShaderStage.FRAGMENT, ...what };
+      });
+      const group = device.createBindGroupLayout({ entries });
+      return keep({ group, whole: device.createPipelineLayout({ bindGroupLayouts: [group] }) });
+    },
+    gpu_pipeline(shader, entry, entrySize, layout, numbers, count) {
+      const [kind, samples, blends, source, target, writes, stencil, mask, ...rest] = words(numbers, 8 + 5 * count);
+      const blend = { srcFactor: FACTORS[source], dstFactor: FACTORS[target] };
+      const module = objects[shader];
+      return keep(device.createRenderPipeline({
+        layout: objects[layout].whole,
+        vertex: { module, entryPoint: "vertex", buffers: vertexBuffers(Uint32Array.from(rest), count) },
+        fragment: {
+          module, entryPoint: text(entry, entrySize),
+          targets: [{ format: formats[kind], blend: blends ? { color: blend, alpha: blend } : undefined, writeMask: writes ? 0xf : 0 }],
+        },
+        depthStencil: stencilState(stencil, mask),
+        multisample: { count: samples },
+      }));
+    },
+    gpu_bind_group_of(layout, items, count) {
+      const numbers = words(items, 2 * count);
+      const entries = Array.from({ length: count }, (_, binding) => {
+        const object = objects[numbers[2 * binding]], size = numbers[2 * binding + 1];
+        const resource = object instanceof GPUBuffer ? { buffer: object, size: size || undefined } : (object.view ?? object);
+        return { binding, resource };
+      });
+      return keep(device.createBindGroup({ layout: objects[layout].group, entries }));
+    },
+    gpu_texture: (width, height, kind, samples) =>
+      keepTexture(device.createTexture({
+        size: [width, height], format: formats[kind], sampleCount: samples,
+        usage: samples > 1 || kind === 2 ? TEXTURE.drawn : TEXTURE.read,
+      })),
+    gpu_write_texture: (it, width, height, from, size) =>
+      device.queue.writeTexture({ texture: objects[it].texture }, bytes(from, size), { bytesPerRow: 4 * width }, [width, height]),
+    gpu_sampler(smooth) {
+      const filter = smooth ? "linear" : "nearest";
+      return keep(device.createSampler({ magFilter: filter, minFilter: filter }));
+    },
+    gpu_open: () => void (encoder = device.createCommandEncoder()),
+    gpu_pass(target, resolve, clear, r, g, b, a, stencil) {
+      pass = encoder.beginRenderPass({
+        colorAttachments: [{
+          view: view(target), resolveTarget: resolve ? view(resolve) : undefined,
+          loadOp: clear ? "clear" : "load", storeOp: "store", clearValue: { r, g, b, a },
+        }],
+        depthStencilAttachment: stencil
+          ? { view: view(stencil), stencilLoadOp: "clear", stencilStoreOp: "discard", stencilClearValue: 0 }
+          : undefined,
+      });
+    },
+    gpu_pass_end: () => void (pass.end(), (pass = null)),
+    gpu_copy: (from, to, width, height) =>
+      encoder.copyTextureToTexture({ texture: objects[from].texture }, { texture: objects[to].texture }, [width, height]),
+    gpu_submit() {
+      device.queue.submit([encoder.finish()]);
+      encoder = null;
+      destroyUnused();
+    },
+    gpu_draw_from: (vertices, first) => pass.draw(vertices, 1, first),
+    gpu_set_bind_group_at: (it, offset) => pass.setBindGroup(0, objects[it], [offset]),
     gpu_free(number) {
+      if (objects[number].texture) {
+        unused.push(objects[number]);
+        if (!encoder) destroyUnused();
+      }
       // The GPU may still use a buffer that is dropped, so freeing it is left to the browser.
       objects[number] = null;
       free.push(number);
