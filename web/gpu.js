@@ -11,11 +11,18 @@ const BLENDS = [
 ];
 const COPY_DST = 8;
 const FACTORS = ["zero", "one", "src-alpha", "one-minus-src-alpha", "dst-alpha", "one-minus-dst-alpha"];
+const TESTS = ["always", "equal", "not-equal"];
+const CHANGES = ["keep", "zero", "replace", "invert", "increment-wrap", "decrement-wrap"];
 const TEXTURE = { read: 1 | 2 | 4 | 16, drawn: 16 }; // copied from and to, bound, and drawn to
 
 /** What the stencil does, by the number that `gpu.rt` gives it. */
 function stencilState(kind, mask) {
   const faces = (front, back = front) => ({ format: "stencil8", stencilFront: front, stencilBack: back, stencilReadMask: mask, stencilWriteMask: 0xff });
+  if (kind === 5) {
+    const act = (shift) => CHANGES[(mask >> shift) & 7], compare = TESTS[(mask >> 16) & 3];
+    const face = (shift) => ({ compare, passOp: act(shift), failOp: act(24) });
+    return { ...faces(face(18), face(21)), stencilReadMask: mask & 0xff, stencilWriteMask: (mask >> 8) & 0xff };
+  }
   return [
     undefined,
     faces({}),
@@ -199,6 +206,7 @@ export function gpuImports(gpu, memory) {
     },
     gpu_draw_from: (vertices, first) => pass.draw(vertices, 1, first),
     gpu_set_bind_group_at: (it, offset) => pass.setBindGroup(0, objects[it], [offset]),
+    gpu_set_stencil_reference: (value) => pass.setStencilReference(value),
     gpu_free(number) {
       if (objects[number].texture) {
         unused.push(objects[number]);

@@ -35,6 +35,7 @@ mod js {
         pub safe fn gpu_submit();
         pub safe fn gpu_draw_from(vertices: u32, first: u32);
         pub safe fn gpu_set_bind_group_at(group: u32, offset: u32);
+        pub safe fn gpu_set_stencil_reference(value: u32);
         pub unsafe fn js_log(text: *const u8, size: usize);
     }
 }
@@ -322,6 +323,37 @@ pub enum Stencil {
     Invert,
     /// Draws where these bits aren't all 0, and sets them to 0.
     Take(u32),
+    Rule(Rule),
+}
+
+/// Draws where the stencil passes a test, and changes it whether it does or not.
+#[derive(Clone, Copy)]
+pub struct Rule {
+    pub test: Test,
+    /// The bits that the test looks at, in the stencil and in `Pass::reference`.
+    pub reads: u32,
+    /// The bits that may change.
+    pub writes: u32,
+    /// Where the test passes, for a triangle that faces the viewer, and for one that faces away.
+    pub front: Change,
+    pub back: Change,
+    pub fails: Change,
+}
+
+#[derive(Clone, Copy)]
+pub enum Test { Always, Equal, NotEqual }
+
+#[derive(Clone, Copy)]
+pub enum Change { Keep, Zero, Reference, Invert, More, Less }
+
+impl Rule {
+    fn number(self) -> u32 {
+        let test = match self.test { Test::Always => 0, Test::Equal => 1, Test::NotEqual => 2 };
+        let change = |it: Change| match it {
+            Change::Keep => 0u32, Change::Zero => 1, Change::Reference => 2, Change::Invert => 3, Change::More => 4, Change::Less => 5,
+        };
+        self.reads | self.writes << 8 | test << 16 | change(self.front) << 18 | change(self.back) << 21 | change(self.fails) << 24
+    }
 }
 
 /// A pipeline's options. A vertex shader is called `vertex`.
@@ -357,6 +389,7 @@ impl Pipeline {
             Some(Stencil::Count) => (2, 0xff),
             Some(Stencil::Invert) => (3, 0xff),
             Some(Stencil::Take(mask)) => (4, mask),
+            Some(Stencil::Rule(rule)) => (5, rule.number()),
         };
         numbers.push(stencil);
         numbers.push(mask);
@@ -453,6 +486,11 @@ impl Pass {
 
     pub fn draw(&mut self, vertices: u32, instances: u32) {
         js::gpu_draw(vertices, instances);
+    }
+
+    /// The value that a `Rule` compares the stencil with. Each pass starts with 0.
+    pub fn reference(&mut self, value: u32) {
+        js::gpu_set_stencil_reference(value);
     }
 
     /// Draws some of the vertices, once.
