@@ -1,0 +1,37 @@
+// A function that a page calls on its own thread, and that shares its work with others.
+#![dialect(Rust)]
+
+use std::thread;
+
+fn in_set(x: f64, y: f64) -> bool {
+    let (mut a, mut b) = (0.0, 0.0);
+    for _ in 0..500 {
+        (a, b) = (a * a - b * b + x, 2.0 * a * b + y);
+        if a * a + b * b > 4.0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// How many points of a grid with this many on each side are in the Mandelbrot set.
+#[unsafe(no_mangle)]
+pub extern "C" fn mandelbrot(side: u32, threads: u32) -> u32 {
+    thread::scope(|scope| {
+        let parts: Vec<_> = (0..threads)
+            .map(|first| {
+                scope.spawn(move || {
+                    let rows = (first..side).step_by(threads as usize);
+                    rows.map(|row| {
+                        let y = row as f64 * 3.0 / side as f64 - 1.5;
+                        (0..side).filter(|it| in_set(*it as f64 * 3.0 / side as f64 - 2.0, y)).count() as u32
+                    })
+                    .sum::<u32>()
+                })
+            })
+            .collect();
+        parts.into_iter().map(|it| it.join().unwrap()).sum()
+    })
+}
+
+fn main() {}

@@ -1,0 +1,24 @@
+// Writes some files, and lists what is there.
+#![dialect(Rust)]
+
+use std::fs;
+use std::io::{self, BufRead, BufReader, Write};
+
+fn main() -> io::Result<()> {
+    let folder = std::env::args().nth(1).unwrap_or("/tmp/notes".to_string());
+    fs::create_dir_all(&folder)?;
+    let mut file = fs::File::create(format!("{folder}/first.txt"))?;
+    writeln!(file, "one")?;
+    writeln!(file, "two")?;
+    drop(file);
+    fs::rename(format!("{folder}/first.txt"), format!("{folder}/lines.txt"))?;
+
+    for entry in fs::read_dir(&folder)? {
+        let entry = entry?;
+        println!("{} has {} bytes", entry.file_name().to_string_lossy(), entry.metadata()?.len());
+    }
+    for line in BufReader::new(fs::File::open(format!("{folder}/lines.txt"))?).lines() {
+        println!("- {}", line?);
+    }
+    fs::remove_dir_all(&folder)
+}

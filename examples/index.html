@@ -1,0 +1,41 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Rattle in a page</title>
+<style>
+  body { max-width: 44rem; margin: 3rem auto; padding: 0 1rem; font: 16px/1.6 system-ui; color: #ddd; background: #0d0d14 }
+  a { color: #9bf } button { font: inherit; padding: .4rem 1rem; margin: 0 1rem 1rem 0 }
+  pre { padding: 1rem; min-height: 12rem; background: #181822; white-space: pre-wrap }
+</style>
+<h1>Rattle in a page</h1>
+<p>Build the examples first, with <code>npm run build:examples</code>. There is also <a href="triangle.html">a triangle</a>, drawn with WebGPU.</p>
+<div>
+  <button value="threads">Threads</button><button value="files">Files</button><button value="echo">Sockets</button><button value="in-page">Threads for a page</button>
+</div>
+<pre></pre>
+<script type="module">
+  import { open, run } from "../host/page.js";
+
+  const out = document.querySelector("pre"), decoder = new TextDecoder();
+  const say = (text) => (out.textContent += text);
+  const load = (name) => fetch(`../build/${name.replaceAll("-", "_")}.wasm`);
+  for (const button of document.querySelectorAll("button")) {
+    button.onclick = async () => {
+      out.textContent = "";
+      const start = performance.now();
+      try {
+        if (button.value === "in-page") {
+          const program = await open(load(button.value), { threads: 4 });
+          for (const threads of [1, 4]) {
+            const start = performance.now(), count = program.exports.mandelbrot(800, threads);
+            say(`${count} points with ${threads} threads in ${Math.round(performance.now() - start)} ms\n`);
+          }
+          program.stop();
+        } else say(`status ${await run(load(button.value), { write: (_, bytes) => say(decoder.decode(bytes)) })}`);
+      } catch (error) {
+        say(error.stack);
+      }
+      say(`\n${Math.round(performance.now() - start)} ms`);
+    };
+  }
+</script>

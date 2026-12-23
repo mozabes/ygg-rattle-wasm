@@ -58,7 +58,7 @@ function shown(type: string, v: any): string {
 }
 
 test("wasm gives what native code does", () => {
-  const { exports } = new WebAssembly.Instance(new WebAssembly.Module(compile(mirOf(source), { exportAll: true }).bytes), { rattle: createHost({ write() {} }).rattle });
+  const { exports } = new WebAssembly.Instance(new WebAssembly.Module(compile(mirOf(source), { exportAll: true }).bytes as Uint8Array<ArrayBuffer>), { rattle: createHost({ write() {} }).rattle });
   const calls: { name: string; type: string; text: string; got: string }[] = [];
   for (const { name, parameters, result } of functions) {
     for (let i = 0; i < 60; i++) {
