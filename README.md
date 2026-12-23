@@ -1,39 +1,102 @@
 # ygg-rattle-wasm
 
-Compiles [Rattle](https://github.com/anthropics/rattle) to WebAssembly.
+Compiles [Rattle](https://github.com/anthropics/rattle), Anthropic's verified language, to
+WebAssembly. Programs run in browsers and in Node, with threads, files, sockets and WebGPU.
 
 Rattle itself only targets x86-64 Linux. This reads the MIR that `rattle mir` writes and turns it
-into wasm, so it needs no changes to Rattle's compiler. It has no dependencies.
+into wasm, so it needs no changes to Rattle's compiler. The compiler and what it runs programs with
+have no dependencies.
+
+This is a personal project. It isn't made or endorsed by Anthropic, and **Rattle's proofs don't
+cover the wasm**: its theorem is about its x86 output.
+
+## Start
+
+You need:
+
+- Node 22.6 or later.
+- A built Rattle compiler, so x86-64 Linux. Building it takes hours; its own README says how. This
+  looks for it at `../rattle/rattle/build/rattle`, and `RATTLE_HOME` can name another `rattle` folder.
+
+The wasm that comes out runs anywhere that wasm does.
 
 ```sh
-npm run start -- FILE.rt            # compiles a program and runs it in Node
-npm run build -- examples/add.rt    # writes build/add.wasm
-npm run mir -- examples/add.rt      # prints the MIR
-npm test
-npm run programs                    # runs Rattle's own test programs
-```
+npm run start -- examples/threads.rt        # compiles a program and runs it in Node
+npm run start -- examples/files.rt FOLDER   # what follows the file goes to the program
+npm run build -- examples/threads.rt        # writes build/threads.wasm
+npm run mir -- examples/add.rt              # prints the MIR
+npm run build                               # without a file, says what the options are
 
-It needs Node 22.6 or later and a built Rattle compiler at `../rattle/rattle/build/rattle`. Set
-`RATTLE_HOME` if it is somewhere else.
+npm run build:examples && npm run examples  # the examples in a page, at localhost:5205
+```
 
 ## What works
 
 The language, both dialects of it, and the standard library: `Vec`, `String`, maps, `println!`,
-closures, `dyn`, `async`, 128-bit integers and SIMD (as plain code, one lane at a time). Of the
-tests in Rattle's own repo, 734 programs give the output that they should.
+closures, `dyn`, `async`, 128-bit integers, SIMD (as plain code, one lane at a time), threads,
+locks, channels, files, pipes, TCP, UDP and Unix sockets, arguments and environment variables.
+Of the tests in Rattle's own repo that can run here, 858 of 861 programs give the output that
+they should.
 
 What doesn't:
 
-- **Threads.** Starting one fails, as on a system that has run out of them.
-- **Files, sockets and arguments.** Only output, input, the clock and random numbers are there.
-- **More than 4 GiB of memory**, and memory is never given back to the browser.
+- **More than 4 GiB of memory.** Shared memory also needs its limit set ahead: `--max-memory`, which
+  is 1 GiB if you leave it out.
+- **Signals, other processes, file locks**, and sending descriptors over a socket.
+- **File times** are kept to about a microsecond.
+- **C libraries and inline assembly.**
+
+A call that isn't supported gives the program an error. `npm run start -- --missing FILE` shows them.
+
+## Running a program
+
+In Node, a program gets the real files and network unless you give it others:
+
+```js
+import { memoryFiles, run } from "ygg-rattle-wasm/node";
+
+const status = await run(bytes, { args: ["program", "/notes"], files: memoryFiles({ "/notes/a.txt": "one" }) });
+```
+
+In a page it gets files in memory, and a network that only reaches the program itself, since browsers
+have no sockets:
+
+```js
+import { memoryFiles, open, run } from "ygg-rattle-wasm/page";
+
+const files = memoryFiles({ "/in.txt": "one" });
+await run(fetch("program.wasm"), { files, write: (fd, bytes) => console.log(new TextDecoder().decode(bytes)) });
+files.text("/out.txt");
+
+// Or call its functions, on the page's own thread.
+const { exports, stop } = await open(fetch("program.wasm"), { threads: 4 });
+exports.mandelbrot(800, 4);
+```
+
+The package isn't on npm. Import `host/node.js` and `host/page.js` from a clone, or install the
+folder.
+
+### Threads
+
+A program that starts threads or uses sockets gets shared memory by itself. All others compile as if there were no
+threads, with plain memory. `--no-threads` prevents shared memory, and then starting a thread fails; `--threads`
+forces it.
+
+Each thread is a worker. For shared memory, a page has to be served with these headers:
+
+```
+Cross-Origin-Opener-Policy: same-origin
+Cross-Origin-Embedder-Policy: require-corp
+```
+
+A page's own thread can't sleep, so while an `open` program waits there, it spins. Keep those
+waits short, or use `run`, which puts a program with threads in a worker.
 
 ## Drawing from Rattle
 
 `ygg_web` (in `web/`) has WebGPU for Rattle. Its calls go from wasm to a small JS file and then to
 the browser, all on the page's own thread, and buffers upload straight from wasm's memory.
-There are textures, bind groups, stencil, multisampling and passes that draw to a texture, which
-`ygg-animation-rattle` uses.
+There are textures, bind groups, stencil, multisampling and passes that draw to a texture.
 
 ```rust
 let mut frame = Frame::begin([0.05, 0.05, 0.08, 1.0]);
@@ -42,15 +105,13 @@ frame.bind(&scene.group);
 frame.draw(3, 1);
 ```
 
-`examples/triangle.rt` is a whole program. To see it, build it, run
-`python3 -m http.server 5203` here and open `localhost:5203/examples/triangle.html`.
+`examples/triangle.rt` is a whole program, and `npm run examples` shows it too.
 
 A page's program exports functions with `#[unsafe(no_mangle)] pub extern "C" fn`, and declares what
 it calls in JS in `unsafe extern "C"`. It also needs a `main`, even an empty one, since that is what
 gives a crate its allocator.
 
 A program of several crates names the others with `--with NAME=ROOT`.
-[ygg-rattle-particle-demo](https://github.com/mozabes/ygg-rattle-particle-demo) is one.
 
 ## Proofs
 
@@ -60,7 +121,6 @@ checked again. The first run takes about half a minute, and later ones a second 
 
 ## Good to know
 
-- **No proof covers the wasm.** Rattle's theorem is about its x86 output.
 - **Plain Rattle has no run-time checks.** Overflow, or an `as` that changes the number, is
   something you prove can't happen. This tool runs no proofs, so there it gives a wrong answer
   silently. `#![dialect(Rust)]` checks as Rust does.
@@ -76,9 +136,9 @@ checked again. The first run takes about half a minute, and later ones a second 
 - **Memory:** a variable that needs an address in MIR stays in locals if nothing really takes it.
 - **Calls:** small functions are pasted in place of a call, and larger ones inside loops.
 - **Size:** `tidy.ts` keeps values on wasm's stack, lets locals share a place, and drops blocks and jumps
-  that do nothing. On the ygg-animation player it cuts the gzipped file from 1.7 MB to 0.6 MB.
+  that do nothing. On a large program, an animation player, it cuts the gzipped file from 1.7 MB to 0.6 MB.
 
-`wasm-opt -O3` no longer makes the player clearly faster, though it still makes it smaller.
+`wasm-opt -O3` no longer makes that program clearly faster, though it still makes it smaller.
 No SIMD is made by itself.
 
 ## Layout
@@ -96,9 +156,30 @@ No SIMD is made by itself.
 | `src/wasm.ts` | Writes wasm's binary format |
 | `src/rattle.ts` | Runs the Rattle compiler |
 | `src/prove.ts` | Runs the prover |
-| `src/host.js` | What a program asks its system for, in a page or in Node |
+| `src/cli.ts` | The command line |
+| `host/node.js`, `host/page.js` | Run a program, in Node or in a page |
+| `host/host.js` | A program's imports: the clock, random numbers, and the way to the rest |
+| `host/kernel.js` | The system calls: descriptors, files, pipes and sockets |
+| `host/threads.js` | Workers, and how a thread's system calls are answered while it sleeps |
+| `host/memory-files.js`, `host/loopback.js` | Files and a network that are only in memory |
 | `runtime/` | Arithmetic that wasm lacks, in Rattle |
 | `web/` | `ygg_web`, and `gpu.js`, the page's half of it |
 
-`npm test` runs each function in `examples/scalars.rt` as wasm, as a native program, and in
-Rattle's interpreter, which stops at undefined behavior.
+## Tests
+
+```sh
+npm run typecheck
+npm run test:host    # threads, files and sockets in Node and Chromium; needs no Rattle
+npm test             # the same, and each function in examples/scalars.rt
+npm run programs     # Rattle's own test programs, or only those whose names have the text given
+```
+
+`npm test` compares each function in `examples/scalars.rt` as wasm, as a native program, and in
+Rattle's interpreter, which stops at undefined behavior. `test:host` uses programs that were
+compiled before; `npm run fixtures` compiles them again.
+
+## License
+
+[MIT](LICENSE). Rattle is Anthropic's, under Apache 2.0. Wasm that you compile has parts of Rattle's
+standard library in it, so that license applies to those parts, as it does to the programs in
+[`test/fixtures`](test/fixtures).
