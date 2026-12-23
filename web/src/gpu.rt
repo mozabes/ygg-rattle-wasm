@@ -36,6 +36,7 @@ mod js {
         pub safe fn gpu_draw_from(vertices: u32, first: u32);
         pub safe fn gpu_set_bind_group_at(group: u32, offset: u32);
         pub safe fn gpu_set_stencil_reference(value: u32);
+        pub safe fn gpu_set_viewport(x: u32, y: u32, width: u32, height: u32);
         pub unsafe fn js_log(text: *const u8, size: usize);
     }
 }
@@ -491,6 +492,11 @@ impl Pass {
     /// The value that a `Rule` compares the stencil with. Each pass starts with 0.
     pub fn reference(&mut self, value: u32) {
         js::gpu_set_stencil_reference(value);
+    }
+
+    /// Draws only in this part of the texture, in pixels, as if that were all of it. Each pass starts with all.
+    pub fn viewport(&mut self, x: u32, y: u32, width: u32, height: u32) {
+        js::gpu_set_viewport(x, y, width, height);
     }
 
     /// Draws some of the vertices, once.

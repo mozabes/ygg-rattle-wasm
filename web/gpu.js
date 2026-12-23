@@ -207,6 +207,7 @@ export function gpuImports(gpu, memory) {
     gpu_draw_from: (vertices, first) => pass.draw(vertices, 1, first),
     gpu_set_bind_group_at: (it, offset) => pass.setBindGroup(0, objects[it], [offset]),
     gpu_set_stencil_reference: (value) => pass.setStencilReference(value),
+    gpu_set_viewport: (x, y, width, height) => pass.setViewport(x, y, width, height, 0, 1),
     gpu_free(number) {
       if (objects[number].texture) {
         unused.push(objects[number]);
