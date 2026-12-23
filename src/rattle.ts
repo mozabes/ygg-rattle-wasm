@@ -53,11 +53,18 @@ export function libraryFile(library: string, step: Step): string {
 /** A crate of the program's own, which may use the standard library. */
 export type Crate = { name: string; root: string };
 
+/** A file gets its real name when it is whole, since a run may be stopped, or another may read it meanwhile. */
+function whole(path: string, write: (partial: string) => void) {
+  const partial = `${path}.${process.pid}`;
+  write(partial);
+  renameSync(partial, path);
+}
+
 /** Writes what a program needs of one of its other crates, and returns the options that name it. */
 function crateImports({ name, root }: Crate): string[] {
   const path = (step: Step) => join(BUILD, `${name}.crate.${step}`);
   for (const step of ["interface", "codegen-interface"] as const) {
-    rattle(step, ...LIBRARY_OPTION, "--crate-name", name, "--output", path(step), ...imports(LIBRARIES), root);
+    whole(path(step), (partial) => rattle(step, ...LIBRARY_OPTION, "--crate-name", name, "--output", partial, ...imports(LIBRARIES), root));
   }
   return ["--interface", path("interface"), "--codegen-interface", path("codegen-interface")];
 }
@@ -67,10 +74,7 @@ function mirFile(source: string, dependencies: string[], name = crateName(source
   const output = join(BUILD, `${name}-${createHash("sha256").update(resolve(source)).digest("hex").slice(0, 8)}.mir`);
   if (keep && existsSync(output) && statSync(output).mtimeMs > statSync(RATTLE).mtimeMs) return output;
   mkdirSync(BUILD, { recursive: true });
-  // It gets its real name when it is whole, so that a run that is stopped leaves no broken file.
-  const partial = `${output}.${process.pid}`;
-  rattle("mir", ...LIBRARY_OPTION, "--crate-name", name, "--output", partial, ...imports(dependencies), ...others, source);
-  renameSync(partial, output);
+  whole(output, (partial) => rattle("mir", ...LIBRARY_OPTION, "--crate-name", name, "--output", partial, ...imports(dependencies), ...others, source));
   return output;
 }
 
@@ -86,7 +90,7 @@ const RUNTIME = join(import.meta.dirname, "../runtime/ygg_runtime.rt");
 function runtimeFile(): string {
   const path = join(BUILD, "ygg_runtime.mir");
   if (!existsSync(path) || statSync(path).mtimeMs < Math.max(statSync(RUNTIME).mtimeMs, statSync(RATTLE).mtimeMs)) {
-    rattle("mir", ...LIBRARY_OPTION, "--crate-name", "ygg_runtime", "--output", path, ...imports(["core"]), RUNTIME);
+    whole(path, (partial) => rattle("mir", ...LIBRARY_OPTION, "--crate-name", "ygg_runtime", "--output", partial, ...imports(["core"]), RUNTIME));
   }
   return path;
 }

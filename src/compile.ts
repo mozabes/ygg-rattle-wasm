@@ -125,6 +125,15 @@ function returnsOf(fn: Fn): number {
   return found;
 }
 
+/** Whether a function only leaves at its very end, so that nothing has to jump there. */
+function isStraight(fn: Fn): boolean {
+  const last = (body: Node[]): boolean => {
+    const s = body.at(-1);
+    return s?.k === "Return" || s?.k === "WithStorage" && last(s[2]);
+  };
+  return returnsOf(fn) === 1 && last(fn.body);
+}
+
 type Home = { locals: number[] } | { address: Address };
 /** A function whose body stands in place of a call. */
 type Inlined = {
@@ -136,6 +145,7 @@ type Inlined = {
   /** Where the result goes, or `null` while it may still be left where it is. */
   target: Home | null;
   fallback?: Home;
+  isStraight: boolean;
   /** The result, if it stays where it is. */
   result?: Value;
   /** The number that every `Return` so far gives, or `null` if they differ or it isn't known. */
@@ -738,6 +748,7 @@ export class FunctionCompiler extends Emitter {
       case "Cond": {
         const on = this.known(this.value(s[0]));
         if (on !== null) return this.body(on ? s[1] : s[2]);
+        if (this.select(s)) return;
         this.operand(s[0]);
         return this.nested("if", false, () => {
           this.body(s[1]);
@@ -766,10 +777,11 @@ export class FunctionCompiler extends Emitter {
         const value = this.value(s[0]);
         if (this.inlined) {
           const { labels, gives } = this.inlined;
+          const leave = () => this.inlined!.isStraight ? undefined : code.br(this.labels.length - labels - 1);
           if (!this.inlined.target) {
             if (this.isSteady(s[0]) && !(value.flat && value.address) && value.ty === this.concrete(this.fn.result)) {
               this.inlined.result = value;
-              return code.br(this.labels.length - labels - 1);
+              return leave();
             }
             this.inlined.target = this.inlined.fallback ?? (value.flat ? { locals: value.flat.leaves.map((it) => this.newLocal(it)) } : { address: this.newSlot(this.program.layout(value.ty).size, this.program.layout(value.ty).align) });
           }
@@ -781,7 +793,7 @@ export class FunctionCompiler extends Emitter {
             value.pushAll();
             this.setAll(target.locals);
           }
-          return code.br(this.labels.length - labels - 1);
+          return leave();
         }
         if (value.flat) value.pushAll();
         else this.copy({ push: () => code.get(this.outPointer), offset: 0 }, value.address!, this.program.layout(value.ty).size);
@@ -803,6 +815,23 @@ export class FunctionCompiler extends Emitter {
       case "Label": return;
     }
     unsupported(`the statement ${s.k}`);
+  }
+
+  /** Picks between two values that are at hand without a branch, as for a `min`. Returns whether it did. */
+  private select(s: Node): boolean {
+    const [then, otherwise] = [s[1], s[2]];
+    if (this.lane || then.length !== 1 || otherwise.length !== 1) return false;
+    const [a, b] = [then[0], otherwise[0]];
+    if (a.k !== "Assign" || b.k !== "Assign" || a[0] !== b[0]) return false;
+    const ty = this.typeOf(a[0]);
+    if (this.program.flat(ty)?.leaves.length !== 1) return false;
+    const values = [a, b].map((it) => this.withoutCode(it[1], ty) ?? (it[1].k === "Operand" ? this.value(it[1][0]) : null));
+    if (values.some((it) => !it || it.address || it.points?.(0) || it.ty !== ty)) return false;
+    values.forEach((it) => it!.pushAll());
+    this.operand(s[0]);
+    this.code.op("select");
+    this.setHome(a[0]);
+    return true;
   }
 
   /** Runs `inner` for the witness that a table holds, with a copy of it for each that there could be. */
@@ -1012,7 +1041,7 @@ export class FunctionCompiler extends Emitter {
     const place = canStay ? null : this.home(target);
     const given = args.map((it) => this.value(it));
     const from = code.mark(), labels = this.labels.length;
-    const inlined: Inlined = { id, outer, depth: (outer?.depth ?? 0) + 1, labels, target: place, fallback: homes.get(target), locals: [], slots: [] };
+    const inlined: Inlined = { id, outer, depth: (outer?.depth ?? 0) + 1, labels, target: place, fallback: homes.get(target), isStraight: isStraight(fn), locals: [], slots: [] };
     const release = () => {
       const { result } = inlined;
       if (result && !(result.flat && result.flat.leaves.every((_, i) => result.bits?.(i) !== undefined))) {
@@ -1043,7 +1072,8 @@ export class FunctionCompiler extends Emitter {
           this.setHome(i);
         } else this.copy(this.homeAddress(i), value.address!, program.layout(value.ty).size);
       });
-      this.nested("block", false, () => this.body(fn.body));
+      if (inlined.isStraight) this.body(fn.body);
+      else this.nested("block", false, () => this.body(fn.body));
       if (inlined.result) {
         if (fn.body[0].k === "Return") code.backTo(from);
         else saved.inlinedStatements = this.inlinedStatements;
