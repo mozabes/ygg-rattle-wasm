@@ -32,6 +32,8 @@ What doesn't:
 
 `ygg_web` (in `web/`) has WebGPU for Rattle. Its calls go from wasm to a small JS file and then to
 the browser, all on the page's own thread, and buffers upload straight from wasm's memory.
+There are textures, bind groups, stencil, multisampling and passes that draw to a texture, which
+`ygg-animation-rattle` uses.
 
 ```rust
 let mut frame = Frame::begin([0.05, 0.05, 0.08, 1.0]);
