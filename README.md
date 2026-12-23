@@ -33,7 +33,7 @@ npm run build:examples && npm run examples  # the examples in a page, at localho
 ## What works
 
 The language, both dialects of it, and the standard library: `Vec`, `String`, maps, `println!`,
-closures, `dyn`, `async`, 128-bit integers, SIMD (as plain code, one lane at a time), threads,
+closures, `dyn`, `async`, 128-bit integers, SIMD, threads,
 locks, channels, files, pipes, TCP, UDP and Unix sockets, arguments and environment variables.
 Of the tests in Rattle's own repo that can run here, 858 of 861 programs give the output that
 they should.
@@ -135,11 +135,19 @@ checked again. The first run takes about half a minute, and later ones a second 
   Branches that a constant decides are left out.
 - **Memory:** a variable that needs an address in MIR stays in locals if nothing really takes it.
 - **Calls:** small functions are pasted in place of a call, and larger ones inside loops.
+- **Vectors:** a `Simd` of 16, 32 or 64 bytes is one, two or four of wasm's `v128`s, and most operations on it
+  are one instruction for each. What wasm lacks is done one lane at a time, as are smaller vectors.
+  `--no-simd` does that everywhere, for browsers from before 2023.
 - **Size:** `tidy.ts` keeps values on wasm's stack, lets locals share a place, and drops blocks and jumps
-  that do nothing. On a large program, an animation player, it cuts the gzipped file from 1.7 MB to 0.6 MB.
+  that do nothing. `merge.ts` makes one function of those with the same code, and puts a function with a
+  single call in its place. `--no-names` leaves out what functions are called, which only errors and profilers show.
 
-`wasm-opt -O3` no longer makes that program clearly faster, though it still makes it smaller.
-No SIMD is made by itself.
+A large program, an animation player, takes 0.47 MB gzipped and runs as fast as when it took 0.83 MB, before
+vectors and `merge.ts`. `wasm-opt -O3` still takes 11% off that. Code written with `Simd` runs 1.4 to 1.7 times as
+fast as one lane at a time, and 2.5 to 3 times as fast as a plain loop, in two small tests: a polynomial over floats
+and counting a byte.
+
+Plain loops aren't turned into vectors.
 
 ## Layout
 
@@ -152,6 +160,7 @@ No SIMD is made by itself.
 | `src/split.ts` | Gives each separate use of a variable a variable of its own |
 | `src/emit.ts` | Loads, stores and temporary locals |
 | `src/tidy.ts` | The last step over each function: less code, and fewer locals |
+| `src/merge.ts` | The last step over the whole module: equal functions, and those with a single call |
 | `src/link.ts` | The whole module: which functions, statics, tables, imports and exports |
 | `src/wasm.ts` | Writes wasm's binary format |
 | `src/rattle.ts` | Runs the Rattle compiler |
@@ -169,7 +178,7 @@ No SIMD is made by itself.
 
 ```sh
 npm run typecheck
-npm run test:host    # threads, files and sockets in Node and Chromium; needs no Rattle
+npm run test:host    # the module writer, and threads, files and sockets in Node and Chromium; needs no Rattle
 npm test             # the same, and each function in examples/scalars.rt
 npm run programs     # Rattle's own test programs, or only those whose names have the text given
 ```

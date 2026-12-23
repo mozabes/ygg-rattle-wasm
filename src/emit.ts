@@ -33,14 +33,20 @@ export type Kept = { key: string };
 export const further = (at: Address, by: number): Address => ({ push: at.push, offset: at.offset + by });
 
 /** The size in memory of a leaf of each type. */
-const LEAF_SIZE: Record<ValType, number> = { i32: 4, i64: 8, f32: 4, f64: 8 };
+const LEAF_SIZE: Record<ValType, number> = { i32: 4, i64: 8, f32: 4, f64: 8, v128: 16 };
+
+/** How wasm sees the lanes of a vector that is kept in `v128`s. */
+export function shapeOf(ty: Concrete, laneSize: number): { shape: string; count: number; signed: boolean; isFloat: boolean } {
+  const { scalar } = ty.of!, isFloat = scalar[0] === "F";
+  return { shape: `${isFloat ? "f" : "i"}${8 * laneSize}x${16 / laneSize}`, count: 16 / laneSize, signed: scalar[0] === "I", isFloat };
+}
 
 export class Emitter {
   link: Linker;
   code = new Code();
   parameterCount = 0;
   extra: ValType[] = [];
-  private free: Record<ValType, number[]> = { i32: [], i64: [], f32: [], f64: [] };
+  private free: Record<ValType, number[]> = { i32: [], i64: [], f32: [], f64: [], v128: [] };
   private taken: [ValType, number][] = [];
 
   constructor(link: Linker) {
@@ -70,8 +76,8 @@ export class Emitter {
 
   /** Gives a function that takes the locals of `temp` back to how they are now. */
   protected temps(): () => void {
-    const { i32, i64, f32, f64 } = this.free;
-    const free = { i32: [...i32], i64: [...i64], f32: [...f32], f64: [...f64] }, taken = [...this.taken];
+    const { i32, i64, f32, f64, v128 } = this.free;
+    const free = { i32: [...i32], i64: [...i64], f32: [...f32], f64: [...f64], v128: [...v128] }, taken = [...this.taken];
     return () => {
       this.free = free;
       this.taken = taken;
@@ -125,6 +131,15 @@ export class Emitter {
   fieldOf(value: Value, variant: number, index: number): Value {
     const { offset, ty } = this.program.field(value.ty, variant, index);
     if (!value.flat) return this.inMemory(ty, further(value.address!, offset));
+    if (this.program.isPacked(value.ty)) {
+      if (value.address) return this.inMemory(ty, further(value.address, offset));
+      const size = this.program.layout(ty).size, { shape, count, signed } = shapeOf(value.ty, size);
+      const pushLane = () => {
+        value.push(Math.floor(index / count));
+        this.code.lane(`${shape}.extract${size < 4 ? (signed ? "_s" : "_u") : ""}`, index % count);
+      };
+      return { ty, flat: this.program.flat(ty), push: pushLane, pushAll: pushLane, address: null };
+    }
     const leaves = value.flat.fields[variant][index] ?? [];
     const push = (i: number) => value.push(leaves[i]);
     const { bits, points } = value;
@@ -167,6 +182,12 @@ export class Emitter {
       });
       return;
     }
+    if (program.isPacked(ty)) {
+      return flat.leaves.forEach((leaf, i) => {
+        from.push();
+        code.load(leaf, 16, from.offset + 16 * i);
+      });
+    }
     if (program.variantCount(ty) > 1) {
       if (flat.leaves.length === 1) return this.loadVariant(ty, from);
       this.pushAddress(from);
@@ -191,6 +212,13 @@ export class Emitter {
         code.store(leaf, Math.min(size, LEAF_SIZE[leaf]), to.offset + 8 * i);
       });
       return;
+    }
+    if (program.isPacked(ty)) {
+      return flat.leaves.forEach((leaf, i) => {
+        to.push();
+        push(i);
+        code.store(leaf, 16, to.offset + 16 * i);
+      });
     }
     if (program.variantCount(ty) > 1) {
       this.pushAddress(to);

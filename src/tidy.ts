@@ -1,18 +1,18 @@
 // The last step over each function: it leaves out what does nothing, keeps values on wasm's stack in
 // place of locals, and lets locals that are never needed at the same time share one.
 
-import { signed, unsigned } from "./wasm.ts";
+import { signed, unsigned, VAL, vectorShape } from "./wasm.ts";
 import type { FunctionType, ValType } from "./wasm.ts";
 
 const BLOCK = 0x02, LOOP = 0x03, IF = 0x04, ELSE = 0x05, END = 0x0b, BR = 0x0c, BR_IF = 0x0d, BR_TABLE = 0x0e, RETURN = 0x0f, UNREACHABLE = 0x00;
 const CALL = 0x10, CALL_INDIRECT = 0x11, DROP = 0x1a, SELECT = 0x1b, GET = 0x20, SET = 0x21, TEE = 0x22, GLOBAL_GET = 0x23, GLOBAL_SET = 0x24;
-const I32_CONST = 0x41, I64_CONST = 0x42, F32_CONST = 0x43, F64_CONST = 0x44, WRAP = 0xa7, EXTEND_U = 0xad, EXTEND_S = 0xac, PREFIX = 0xfc, ATOMIC = 0xfe;
+const I32_CONST = 0x41, I64_CONST = 0x42, F32_CONST = 0x43, F64_CONST = 0x44, WRAP = 0xa7, EXTEND_U = 0xad, EXTEND_S = 0xac, PREFIX = 0xfc, VECTOR = 0xfd, ATOMIC = 0xfe;
 
 /** What an instruction can't be moved across, or left out for. */
 const READS = 1, WRITES = 2, STAYS = 4;
-type Instruction = {
+export type Instruction = {
   op: number;
-  /** The local, or how many blocks a branch leaves. */
+  /** The local, the function that is called, or how many blocks a branch leaves. */
   n: number;
   /** The branches of a table. */
   to?: number[];
@@ -21,7 +21,7 @@ type Instruction = {
   pushes: number;
   does: number;
 };
-const make = (op: number, n: number, pops: number, pushes: number, does = 0, bytes = [op]): Instruction => ({ op, n, bytes, pops, pushes, does });
+export const make = (op: number, n: number, pops: number, pushes: number, does = 0, bytes = [op]): Instruction => ({ op, n, bytes, pops, pushes, does });
 
 export type Signatures = { ofFunction(index: number): FunctionType; types: FunctionType[] };
 
@@ -43,7 +43,7 @@ function decode(code: number[], signatures: Signatures): Instruction[] {
     const from = at, op = code[at++];
     const add = (n: number, pops: number, pushes: number, does = 0) =>
       out.push(at - from === 1 ? (plain[op] ??= make(op, n, pops, pushes, does)) : make(op, n, pops, pushes, does, code.slice(from, at)));
-    const call = (type: FunctionType, more: number) => add(0, type.parameters.length + more, type.results.length, READS | WRITES | STAYS);
+    const call = (type: FunctionType, more: number, n = 0) => add(n, type.parameters.length + more, type.results.length, READS | WRITES | STAYS);
     if (op === BLOCK || op === LOOP || op === IF) {
       at++;
       add(0, op === IF ? 1 : 0, 0, STAYS);
@@ -54,7 +54,10 @@ function decode(code: number[], signatures: Signatures): Instruction[] {
       const to = Array.from({ length: number() + 1 }, number);
       add(0, 1, 0, STAYS);
       out[out.length - 1].to = to;
-    } else if (op === CALL) call(signatures.ofFunction(number()), 0);
+    } else if (op === CALL) {
+      const of = number();
+      call(signatures.ofFunction(of), 0, of);
+    }
     else if (op === CALL_INDIRECT) {
       const type = signatures.types[number()];
       at++;
@@ -63,7 +66,7 @@ function decode(code: number[], signatures: Signatures): Instruction[] {
     else if (op === SELECT) add(0, 3, 1);
     else if (op === GET) add(number(), 0, 1);
     else if (op === SET) add(number(), 1, 0);
-    else if (op === TEE) add(number(), 1, 1);
+    else if (op === TEE) add(number(), 1, 1, STAYS);
     else if (op === GLOBAL_GET) add(number(), 0, 1, READS);
     else if (op === GLOBAL_SET) add(number(), 1, 0, WRITES | STAYS);
     else if (op >= 0x28 && op <= 0x35) {
@@ -90,6 +93,12 @@ function decode(code: number[], signatures: Signatures): Instruction[] {
         at += what === 10 ? 2 : 1;
         add(0, 3, 0, READS | WRITES | STAYS);
       }
+    } else if (op === VECTOR) {
+      const what = number(), { imm, pops } = vectorShape(what);
+      if (imm === "memory") number(), number();
+      else at += imm;
+      if (what === 11) add(0, 2, 0, WRITES | STAYS);
+      else add(0, pops, 1, imm === "memory" ? READS : 0);
     } else if (op === ATOMIC) {
       const what = number();
       number();
@@ -492,8 +501,8 @@ function share(code: Instruction[], parameters: number, types: ValType[]): { cod
     if (it.op !== GET && it.op !== SET && it.op !== TEE) return out.push(it);
     const n = numbers.get(placeOf[it.n])!, last = out[out.length - 1];
     if (it.op === SET && last.op === GET && last.n === n) return out.pop();
-    if (it.op === GET && last?.op === SET && last.n === n) return (out[out.length - 1] = make(TEE, n, 1, 1));
-    out.push(make(it.op, n, it.pops, it.pushes));
+    if (it.op === GET && last?.op === SET && last.n === n) return (out[out.length - 1] = make(TEE, n, 1, 1, STAYS));
+    out.push(make(it.op, n, it.pops, it.pushes, it.does));
   });
   return { code: out, locals: own.map((it) => it.type) };
 }
@@ -514,11 +523,93 @@ const COMPARE: ((a: bigint, b: bigint, u: (n: bigint) => bigint) => boolean)[] =
 ];
 const WORK: Record<number, (a: bigint, b: bigint) => bigint> = { 0: (a, b) => a + b, 1: (a, b) => a - b, 2: (a, b) => a * b, 7: (a, b) => a & b, 8: (a, b) => a | b, 9: (a, b) => a ^ b };
 
+// In the order of `COMPARE`: what is true just when each isn't.
+const OPPOSITE = [1, 0, 8, 9, 6, 7, 4, 5, 2, 3];
+const EQZ = 0x45, EQZ_64 = 0x50, F32_EQ = 0x5b, F64_EQ = 0x61;
+const opposite = (op: number): number | null =>
+  op > EQZ && op < EQZ_64 ? 0x46 + OPPOSITE[op - 0x46] : op > EQZ_64 && op < F32_EQ ? 0x51 + OPPOSITE[op - 0x51]
+  : op === F32_EQ || op === F64_EQ ? op + 1 : op === F32_EQ + 1 || op === F64_EQ + 1 ? op - 1 : null;
+const isTest = (it: Instruction | undefined) => !!it && it.op >= EQZ && it.op <= 0x66;
+const isBit = (it: Instruction | undefined) => isTest(it) || it?.op === I32_CONST && it.bytes.length === 2 && it.bytes[1] < 2;
+
+/** The locals that only ever hold 0 or 1, going by what is worked out right before each is set. */
+function bitsOf(code: Instruction[], parameters: number, types: ValType[]): Uint8Array {
+  const is = new Uint8Array(types.length);
+  for (let i = parameters; i < types.length; i++) is[i] = types[i] === "i32" ? 1 : 0;
+  code.forEach((it, i) => {
+    if ((it.op === SET || it.op === TEE) && !isBit(code[i - 1])) is[it.n] = 0;
+  });
+  return is;
+}
+
+/**
+ * Keeps an i64 as an i32 if that is all that is ever needed of it, as with most addresses. The others
+ * need their upper half in few places, and it is known to be zero.
+ */
+function narrower(code: Instruction[], parameters: number, types: ValType[]): { code: Instruction[]; types: ValType[] } {
+  const count = types.length, wraps = new Int32Array(count), wide = new Int32Array(count), isShort = new Uint8Array(count).fill(1);
+  code.forEach((it, i) => {
+    if (!isLocal(it.op) || types[it.n] !== "i64") return;
+    if (it.op !== SET) code[i + 1]?.op === WRAP ? wraps[it.n]++ : wide[it.n]++;
+    if (it.op === GET) return;
+    const last = code[i - 1], value = last.op === I64_CONST ? valueOf(last) : -1n;
+    if (last.op !== EXTEND_U && (value < 0n || value >= 1n << 32n)) isShort[it.n] = 0;
+  });
+  const isNarrow = (n: number) => n >= parameters && wraps[n] > 0 && (!wide[n] || (isShort[n] === 1 && wraps[n] > wide[n]));
+  if (!types.some((_, i) => isNarrow(i))) return { code, types };
+  const out: Instruction[] = [], wrap = make(WRAP, 0, 1, 1), extend = make(EXTEND_U, 0, 1, 1);
+  code.forEach((it, i) => {
+    if (it.op === WRAP && isLocal(code[i - 1].op) && code[i - 1].op !== SET && isNarrow(code[i - 1].n)) return;
+    if (!isLocal(it.op) || !isNarrow(it.n)) return out.push(it);
+    if (it.op !== GET) out.push(wrap);
+    out.push(it);
+    if (it.op !== SET && code[i + 1]?.op !== WRAP) out.push(extend);
+  });
+  return { code: out, types: types.map((it, i) => (isNarrow(i) ? "i32" : it)) };
+}
+
 /** Shorter ways to write the same. */
-function shorter(code: Instruction[]): Instruction[] {
-  const out: Instruction[] = [];
+function shorter(code: Instruction[], parameters: number, types: ValType[]): Instruction[] {
+  const out: Instruction[] = [], bits = bitsOf(code, parameters, types);
+  const isTruth = (it: Instruction | undefined) => isBit(it) || (it?.op === GET || it?.op === TEE) && bits[it.n] === 1;
   for (const it of code) {
     const last = out[out.length - 1], { op } = it;
+    if (op === EQZ && last) {
+      const other = opposite(last.op);
+      if (other !== null) {
+        out[out.length - 1] = make(other, 0, 2, 1);
+        continue;
+      }
+      if (last.op === EQZ && isTruth(out[out.length - 2])) {
+        out.pop();
+        continue;
+      }
+    }
+    if (op === EQZ_64 && last?.op === EXTEND_U) {
+      out[out.length - 1] = make(EQZ, 0, 1, 1);
+      continue;
+    }
+    if (op === IF || op === BR_IF) {
+      // Any number but zero will do.
+      for (let test = last; test; test = out[out.length - 1]) {
+        if (test.op === EQZ && out[out.length - 2]?.op === EQZ) out.length -= 2;
+        else if (test.op === 0x47 && isConstant(out[out.length - 2]) && valueOf(out[out.length - 2]) === 0n) out.length -= 2;
+        else break;
+      }
+      out.push(it);
+      continue;
+    }
+    if (op === WRAP && last?.op === 0x29) {
+      // The lower half comes first in memory.
+      out[out.length - 1] = make(0x28, 0, 1, 1, READS, [0x28, Math.min(2, last.bytes[1]), ...last.bytes.slice(2)]);
+      continue;
+    }
+    // A store takes only the lower bits.
+    if ((op === 0x3a && (last?.op === 0xc0 || last?.op === 0xc1)) || (op === 0x3b && last?.op === 0xc1)) out.pop();
+    else if ((op === 0x3a || op === 0x3b) && last?.op === 0x71 && isConstant(out[out.length - 2])) {
+      const mask = op === 0x3a ? 255n : 65535n;
+      if ((valueOf(out[out.length - 2]) & mask) === mask) out.length -= 2;
+    }
     if (op === WRAP && (last?.op === EXTEND_U || last?.op === EXTEND_S)) {
       out.pop();
       continue;
@@ -534,6 +625,34 @@ function shorter(code: Instruction[]): Instruction[] {
       out.length -= taken;
       out.push(...made);
     };
+    if (!is64 && isTruth(before) && op >= 0x46 && op <= 0x73) {
+      // The same as the bit, or its opposite.
+      const same = (op === 0x46 && b === 1n) || (op === 0x47 && b === 0n) || (op === 0x71 && b === 1n) || (op === 0x73 && b === 0n);
+      const other = (op === 0x47 && b === 1n) || (op === 0x46 && b === 0n) || (op === 0x73 && b === 1n);
+      if (same) {
+        out.pop();
+        continue;
+      }
+      if (other) {
+        const turned = opposite(before.op);
+        put(turned === null ? 1 : 2, make(turned ?? EQZ, 0, turned === null ? 1 : 2, 1));
+        continue;
+      }
+    }
+    if (is64 && before?.op === EXTEND_U && COMPARE[compare] && b >= 0n && b < 1n << 32n) {
+      // Both fit in an i32, without a sign.
+      put(2, constant(false, b), make(0x46 + (compare < 2 ? compare : compare | 1), 0, 2, 1));
+      continue;
+    }
+    if (it.op === (is64 ? 0x7c : 0x6a) || it.op === (is64 ? 0x7d : 0x6b)) {
+      // Adds what was added before.
+      const earlier = out[out.length - 3], isAdd = work === 0, wasAdd = before?.op === (is64 ? 0x7c : 0x6a);
+      if (earlier?.op === last.op && (wasAdd || before?.op === (is64 ? 0x7d : 0x6b))) {
+        const total = (wasAdd ? valueOf(earlier) : -valueOf(earlier)) + (isAdd ? b : -b);
+        put(3, ...(BigInt.asIntN(bits, total) === 0n ? [] : [constant(is64, total), make(is64 ? 0x7c : 0x6a, 0, 2, 1)]));
+        continue;
+      }
+    }
     if (op === WRAP) put(1, constant(false, b));
     else if (op === EXTEND_U) put(1, constant(true, BigInt.asUintN(32, b)));
     else if (op === EXTEND_S) put(1, constant(true, b));
@@ -612,7 +731,7 @@ function numbered(code: Instruction[], parameters: number, types: ValType[]): { 
   for (let i = 0; i < parameters; i++) numbers[i] = i;
   for (const it of code) if (isLocal(it.op) && numbers[it.n] < 0) numbers[it.n] = kept.push(types[it.n]) - 1;
   if (kept.length + 32 > 0.8 * types.length) return { code, types };
-  return { code: code.map((it) => (isLocal(it.op) && numbers[it.n] !== it.n ? make(it.op, numbers[it.n], it.pops, it.pushes) : it)), types: kept };
+  return { code: code.map((it) => (isLocal(it.op) && numbers[it.n] !== it.n ? make(it.op, numbers[it.n], it.pops, it.pushes, it.does) : it)), types: kept };
 }
 
 /** `if` around a lone jump, as one conditional jump. */
@@ -621,7 +740,7 @@ function withConditionalJumps(code: Instruction[]): Instruction[] {
   for (let i = 0; i < code.length; i++) {
     const [it, jump, end] = code.slice(i, i + 3);
     if (it.op === IF && jump.op === BR && end.op === END && jump.n > 0) {
-      out.push(make(BR_IF, 0, 1, 0, STAYS, [BR_IF, ...unsigned(jump.n - 1)]));
+      out.push(make(BR_IF, jump.n - 1, 1, 0, STAYS, [BR_IF, ...unsigned(jump.n - 1)]));
       i += 2;
     } else out.push(it);
   }
@@ -629,22 +748,120 @@ function withConditionalJumps(code: Instruction[]): Instruction[] {
 }
 
 const MOST_ROUNDS = 6;
-export function tidy(bytes: number[], type: FunctionType, locals: ValType[], signatures: Signatures): { code: number[]; locals: ValType[] } {
+export type Tidied = { code: Instruction[]; locals: ValType[] };
+export const tidy = (bytes: number[], type: FunctionType, locals: ValType[], signatures: Signatures) => tidyCode(decode(bytes, signatures), type, locals);
+export function tidyCode(decoded: Instruction[], type: FunctionType, locals: ValType[]): Tidied {
   const parameters = type.parameters.length;
-  let { code, types } = numbered(straighter(shorter(withoutUnreached(decode(bytes, signatures)))), parameters, [...type.parameters, ...locals]);
+  let { code, types } = numbered(straighter(shorter(withoutUnreached(decoded), parameters, [...type.parameters, ...locals])), parameters, [...type.parameters, ...locals]);
   for (let i = 0; i < MOST_ROUNDS; i++) {
     // What is worked out by now can show that a branch is never taken.
     if (i === 2 || i === 4) code = withoutUnreached(straighter(code));
     const next = round(code, types.length);
     if (!next) break;
-    ({ code, types } = numbered(shorter(next), parameters, types));
+    ({ code, types } = narrower(shorter(next, parameters, types), parameters, types));
+    ({ code, types } = numbered(code, parameters, types));
   }
-  code = straighter(code);
+  code = shorter(straighter(code), parameters, types);
   const shared = share(code, parameters, types);
+  return { code: withConditionalJumps(shared.code), locals: shared.locals };
+}
+export function encode(code: Instruction[]): number[] {
   const out: number[] = [];
-  for (const it of withConditionalJumps(shared.code)) {
-    if (it.op === GET || it.op === SET || it.op === TEE) out.push(it.op, ...unsigned(it.n));
+  for (const it of code) {
+    if (isLocal(it.op) || it.op === CALL) out.push(it.op, ...unsigned(it.n));
     else for (const byte of it.bytes) out.push(byte);
   }
-  return { code: out, locals: shared.locals };
+  return out;
+}
+
+/** A function's code with some bodies in place of the calls to them, those that `bodyOf` gives. */
+export function inlined(of: FunctionType & Tidied, bodyOf: (index: number) => (FunctionType & Tidied) | null): Tidied {
+  const out: Instruction[] = [], locals = [...of.locals];
+  const local = (type: ValType) => of.parameters.length + locals.push(type) - 1;
+  for (const it of of.code) {
+    const body = it.op === CALL ? bodyOf(it.n) : null;
+    if (!body) {
+      out.push(it);
+      continue;
+    }
+    const types = [...body.parameters, ...body.locals], own = types.map(local), results = body.results.map(local);
+    for (let i = body.parameters.length - 1; i >= 0; i--) out.push(make(SET, own[i], 1, 0));
+    // In a loop, the locals still have what the last turn left there.
+    const atStart = backward(body.code, types.length, () => {});
+    for (let i = body.parameters.length; i < types.length; i++) if (atStart.has(i)) out.push(...zero(types[i]), make(SET, own[i], 1, 0));
+    out.push(make(BLOCK, 0, 0, 0, STAYS, [BLOCK, 0x40]));
+    let depth = 0;
+    const leave = () => {
+      for (let i = results.length - 1; i >= 0; i--) out.push(make(SET, results[i], 1, 0));
+    };
+    body.code.forEach((inner, i) => {
+      if (inner.op === RETURN) {
+        leave();
+        return out.push(make(BR, depth, 0, 0, STAYS, [BR, ...unsigned(depth)]));
+      }
+      if (isLocal(inner.op)) return out.push(make(inner.op, own[inner.n], inner.pops, inner.pushes, inner.does));
+      if (isOpener(inner.op)) depth++;
+      else if (inner.op === END) depth--;
+      // Its last `end` comes after what it gives, if anything gets there.
+      if (i === body.code.length - 1 && !leaves(body.code[i - 1]?.op)) leave();
+      out.push(inner);
+    });
+    for (const result of results) out.push(make(GET, result, 0, 1));
+  }
+  return { code: out, locals };
+}
+const zero = (type: ValType): Instruction[] => {
+  if (type === "v128") return [constant(false, 0n), make(VECTOR, 0, 1, 1, 0, [VECTOR, 15])];
+  if (type === "i32" || type === "i64") return [constant(type === "i64", 0n)];
+  const op = type === "f32" ? F32_CONST : F64_CONST;
+  return [make(op, 0, 0, 1, 0, [op, ...Array(type === "f32" ? 4 : 8).fill(0)])];
+};
+
+/**
+ * Where every way out of a block sets the same local, the block gives the value and one `set` after it
+ * is enough. Nothing else here knows blocks that give something, so this comes after all of it.
+ */
+export function withResults(code: Instruction[], types: ValType[]): Instruction[] {
+  type Open = { at: number; exits: number[]; other: number; isPlain: boolean };
+  const open: Open[] = [], gone = new Uint8Array(code.length), becomes = new Map<number, Instruction>(), after = new Map<number, Instruction>();
+  /** The `set` that comes right before, going by what was moved so far. */
+  const setBefore = (i: number): { at: number; n: number; isMoved: boolean } | null => {
+    const last = i - 1;
+    const moved = after.get(last);
+    if (moved) return { at: last, n: moved.n, isMoved: true };
+    return last >= 0 && !gone[last] && code[last].op === SET ? { at: last, n: code[last].n, isMoved: false } : null;
+  };
+  const targetOf = (n: number): Open | undefined => open[open.length - 1 - n];
+  code.forEach((it, i) => {
+    if (isOpener(it.op)) return void open.push({ at: i, exits: [], other: -1, isPlain: it.op !== LOOP });
+    if (it.op === ELSE) open[open.length - 1].other = i;
+    else if (it.op === BR) targetOf(it.n)?.exits.push(i);
+    else if (it.op === BR_IF) {
+      const target = targetOf(it.n);
+      if (target) target.isPlain = false;
+    } else if (it.op === BR_TABLE) for (const n of it.to!) {
+      const target = targetOf(n);
+      if (target) target.isPlain = false;
+    }
+    if (it.op !== END) return;
+    const block = open.pop();
+    if (!block || !block.isPlain || (code[block.at].op === IF && block.other < 0)) return;
+    const ends = [...block.exits];
+    for (const end of [i, block.other]) if (end >= 0 && !leaves(code[end - 1].op)) ends.push(end);
+    const sets = ends.map(setBefore), n = sets[0]?.n;
+    if (sets.length < 2 || n === undefined || sets.some((set) => set?.n !== n)) return;
+    for (const set of sets) set!.isMoved ? after.delete(set!.at) : (gone[set!.at] = 1);
+    const { op } = code[block.at];
+    becomes.set(block.at, make(op, 0, op === IF ? 1 : 0, 0, STAYS, [op, VAL[types[n]]]));
+    after.set(i, make(SET, n, 1, 0));
+  });
+  const out: Instruction[] = [];
+  code.forEach((it, i) => {
+    const last = out[out.length - 1];
+    if (it.op === GET && last?.op === SET && last.n === it.n) out[out.length - 1] = make(TEE, it.n, 1, 1, STAYS);
+    else if (!gone[i]) out.push(becomes.get(i) ?? it);
+    const set = after.get(i);
+    if (set) out.push(set);
+  });
+  return out;
 }

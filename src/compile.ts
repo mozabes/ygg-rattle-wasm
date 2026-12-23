@@ -6,12 +6,12 @@
 // An integer of 32 bits or fewer is an i32, extended by its own sign. `usize` and pointers are
 // i64, since Rattle resolves their size to 64 bits before it writes MIR.
 
-import { Emitter, further, type Address, type Kept, type Part, type Value } from "./emit.ts";
+import { Emitter, further, shapeOf, type Address, type Kept, type Part, type Value } from "./emit.ts";
 import { TABLE, type Linker } from "./link.ts";
 import type { Fn, Node, Place, Ty } from "./mir.ts";
 import { ASSIGNS, splitVariables } from "./split.ts";
 import { OtherTable, Unsupported, unsupported, type Concrete, type Env } from "./types.ts";
-import { STACK_LIMIT, STACK_TOP, THREAD_LOCALS, type AtomicOp, type FunctionType, type Op, type ValType } from "./wasm.ts";
+import { hasVectorOp, STACK_LIMIT, STACK_TOP, THREAD_LOCALS, type AtomicOp, type FunctionType, type Op, type ValType } from "./wasm.ts";
 
 type Number_ =
   | { kind: "int"; width: number; signed: boolean; val: "i32" | "i64" }
@@ -78,7 +78,7 @@ function mentioned(node: any, all = new Set<number>()): Set<number> {
   return all;
 }
 
-const MOST_STATEMENTS = 16, MOST_IN_LOOP = 80, MOST_NESTED = 10, MOST_INLINED = 3000, MOST_ROOM = 128, MOST_DROPPED = 400_000;
+const MOST_STATEMENTS = 8, MOST_IN_LOOP = 60, MOST_NESTED = 10, MOST_INLINED = 3000, MOST_ROOM = 128, MOST_DROPPED = 400_000;
 const sizes = new WeakMap<Fn, number>();
 /** What usually takes no code, since a variable can stand for it. */
 const FREE = new Set(["Operand", "ChooseBits", "RoundingCast", "AddressOf", "Extract", "Construct", "VariantOf", "SizeOf", "AlignOf", "ConstValue", "IsSame", "StaticPointer"]);
@@ -132,6 +132,10 @@ function isStraight(fn: Fn): boolean {
   };
   return returnsOf(fn) === 1 && last(fn.body);
 }
+
+/** Pushes one of the `v128`s that a vector takes. */
+type PushPart = (part: number) => void;
+const shapeFor = (type: Number_, size: number) => `${type.kind === "float" ? "f" : "i"}${8 * size}x${16 / size}`;
 
 type Home = { locals: number[] } | { address: Address };
 /** A function whose body stands in place of a call. */
@@ -1999,6 +2003,7 @@ export class FunctionCompiler extends Emitter {
         const isPlain = (it: Value) => it.ty.k === "scalar" && it.flat!.leaves.length === 1;
         const own = this.inMemory(ty, to ?? { push: () => {}, offset: 0 });
         const from = this.concrete(op[0]), into = this.concrete(op[1]);
+        if (program.isPacked(from) && program.isPacked(into) && !a.address && program.layout(from).size === program.layout(into).size) return a.pushAll();
         if (isPlain(a) && into.k === "scalar" && program.flat(into)!.leaves[0] === a.flat!.leaves[0] && program.layout(from).size >= 4) return a.pushAll();
         void own;
         const slot = this.slot(Math.max(program.layout(from).size, program.layout(into).size), Math.max(program.layout(from).align, program.layout(into).align));
@@ -2262,6 +2267,245 @@ export class FunctionCompiler extends Emitter {
     code.op("end");
   }
 
+  // ---- Vectors, whole
+
+  /** Pushes the `v128` with this number, of those that a vector takes. */
+  private wholeOf(o: Node, lanes: number, size: number): PushPart | null {
+    const { code, program } = this, value = this.value(o);
+    if (value.ty.k !== "simd") {
+      if (value.ty.k !== "scalar" || value.flat?.leaves.length !== 1 || program.layout(value.ty).size !== size) return null;
+      return () => {
+        value.pushAll();
+        code.vector(`${shapeFor(numberOf(value.ty), size)}.splat`);
+      };
+    }
+    if (!program.isPacked(value.ty) || value.ty.count !== lanes || program.layout(value.ty.of!).size !== size) return null;
+    const { address } = value;
+    if (!address) return value.push;
+    return (part) => {
+      address.push();
+      code.load("v128", 16, address.offset + 16 * part);
+    };
+  }
+
+  /** An expression on every lane at once, or `null` if wasm has nothing for it. */
+  private wholeRvalue(v: Node, ty: Concrete, lanes: number): PushPart | null {
+    const { code, program } = this, size = program.layout(ty).size;
+    switch (v.k) {
+      case "Operand": return this.wholeOf(v[0], lanes, size);
+      case "ChooseBits": return this.wholeOf(v[1], lanes, size);
+      case "BitCast": return this.wholeOf(v[2], lanes, size);
+      case "Unary": {
+        const type = numberOf(this.concrete(v[1])), a = this.wholeOf(v[2], lanes, size);
+        if (!a || type.kind === "int" && (type.width === 1 || type.width === 128)) return null;
+        if (v[0].k === "Canonical") return a;
+        const rounding: Record<string, string> = { TowardZero: "trunc", TowardNegative: "floor", TowardPositive: "ceil", TiesEven: "nearest" };
+        const names: Record<string, string> = { Neg: "neg", Abs: "abs", Sqrt: "sqrt", CountOnes: "popcnt" };
+        const name = v[0].k === "Not" ? "v128.not" : `${shapeFor(type, size)}.${v[0].k === "ToWhole" ? rounding[v[0][1]] : names[v[0].k]}`;
+        if (!hasVectorOp(name) || type.kind === "int" && v[0].k === "Abs" && v[0][0] === "Saturating") return null;
+        return (part) => {
+          a(part);
+          code.vector(name);
+        };
+      }
+      case "Binary": return this.wholeBinary(v[0], this.concrete(v[1]), v[2], v[3], lanes, size);
+      case "Cast": case "TruncatingCast": case "RoundingCast": {
+        const [fromTy, intoTy, value] = v.k === "RoundingCast" ? [v[1], v[2], v[3]] : [v[0], v[1], v[2]];
+        const from = numberOf(this.concrete(fromTy)), into = numberOf(this.concrete(intoTy)), own = program.layout(this.concrete(fromTy)).size;
+        const a = this.wholeOf(value, lanes, own);
+        if (!a) return null;
+        const [before, after] = [shapeFor(from, own), shapeFor(into, size)];
+        if (from.kind === "float" || into.kind === "float") {
+          if (before === after) return a;
+          const [name, int] = into.kind === "int" ? ["i32x4.trunc_sat_f32x4", into] : ["f32x4.convert_i32x4", from as typeof into & { kind: "int" }];
+          if (own !== 4 || size !== 4) return null;
+          return (part) => {
+            a(part);
+            code.vector(`${name}_${int.signed ? "s" : "u"}`);
+          };
+        }
+        if (from.width === 1 || into.width === 1) return null;
+        if (own === size) return a;
+        if (size === 2 * own) {
+          return (part) => {
+            a(part >> 1);
+            code.vector(`${after}.extend_${part & 1 ? "high" : "low"}_${before}_${from.signed ? "s" : "u"}`);
+          };
+        }
+        if (own !== 2 * size) return null;
+        return (part) => {
+          a(2 * part);
+          a(2 * part + 1);
+          code.shuffle(Array.from({ length: 16 }, (_, i) => Math.floor(i / size) * own + (i % size)));
+        };
+      }
+    }
+    return null;
+  }
+
+  private wholeBinary(op: Node, ty: Concrete, x: Node, y: Node, lanes: number, size: number): PushPart | null {
+    const { code } = this, type = numberOf(ty), shape = shapeFor(type, size);
+    if (this.program.layout(ty).size !== size) return null;
+    const a = this.wholeOf(x, lanes, size);
+    if (!a || type.kind === "int" && type.width === 1 && !["BitAnd", "BitOr", "BitXor"].includes(op.k)) return null;
+    const sign = type.kind === "int" ? (type.signed ? "_s" : "_u") : "";
+    if (type.kind === "int" && ["Shl", "Shr", "RotateLeft", "RotateRight"].includes(op.k)) {
+      // wasm shifts every lane by the same amount, and takes that modulo the width itself.
+      const by = this.value(y);
+      if (by.ty.k !== "scalar") return null;
+      const shift = (name: string, isBack: boolean) => {
+        if (isBack) this.i32(type.width);
+        this.amount(by, "i32");
+        if (isBack) code.op("i32.sub");
+        code.vector(`${shape}.${name}`);
+      };
+      return (part) => {
+        a(part);
+        if (op.k === "Shl") return shift("shl", false);
+        if (op.k === "Shr") return shift("shr" + sign, false);
+        shift("shl", op.k === "RotateRight");
+        a(part);
+        shift("shr_u", op.k === "RotateLeft");
+        code.vector("v128.or");
+      };
+    }
+    const b = this.wholeOf(y, lanes, size);
+    if (!b) return null;
+    const both = (name: string): PushPart | null => hasVectorOp(name) ? (part) => (a(part), b(part), code.vector(name)) : null;
+    if (["Eq", "Ne"].includes(op.k)) return both(`${shape}.${op.k.toLowerCase()}`);
+    if (["Lt", "Le", "Gt", "Ge"].includes(op.k)) return both(`${shape}.${op.k.toLowerCase()}${sign}`);
+    if (type.kind === "float") {
+      if (op.k === "Min" || op.k === "Max") {
+        // The second, unless the first is a number that comes before it. So a NaN gives the other.
+        return (part) => {
+          b(part), a(part);
+          a(part), b(part), code.vector(`${shape}.${op.k === "Min" ? "gt" : "lt"}`);
+          a(part), a(part), code.vector(`${shape}.ne`), code.vector("v128.or");
+          code.vector("v128.bitselect");
+        };
+      }
+      if (op.k === "CopySign") {
+        return (part) => {
+          b(part), a(part);
+          code.constant(type.val, 1n << BigInt(8 * size - 1));
+          code.vector(`${shape}.splat`), code.vector("v128.bitselect");
+        };
+      }
+      const names: Record<string, string> = { Add: "add", Sub: "sub", Mul: "mul", Div: "div", Minimum: "min", Maximum: "max" };
+      return names[op.k] ? both(`${shape}.${names[op.k]}`) : null;
+    }
+    const isSaturating = op[0] === "Saturating";
+    switch (op.k) {
+      case "BitAnd": return both("v128.and");
+      case "BitOr": return both("v128.or");
+      case "BitXor": return both("v128.xor");
+      case "BitNand": return (part) => (a(part), b(part), code.vector("v128.and"), code.vector("v128.not"));
+      case "Add": case "Sub": return both(`${shape}.${op.k.toLowerCase()}${isSaturating ? `_sat${sign}` : ""}`);
+      case "Mul": return isSaturating ? null : both(`${shape}.mul`);
+      case "Min": case "Max": return both(`${shape}.${op.k.toLowerCase()}${sign}`);
+    }
+    return null;
+  }
+
+  /** Lanes that are all ones where a mask is on, for lanes of this size. */
+  private wholeMask(mask: Node, lanes: number, size: number): PushPart | null {
+    const { code } = this;
+    if (mask.k !== "TopBits" && mask.k !== "TrueLanes") return null;
+    const a = this.wholeOf(mask[0], lanes, size);
+    if (!a || mask.k === "TrueLanes" && size !== 1) return null;
+    return (part) => {
+      a(part);
+      if (mask.k === "TrueLanes") return code.vector("i8x16.neg");
+      this.i32(8 * size - 1);
+      code.vector(`i${8 * size}x${16 / size}.shr_s`);
+    };
+  }
+
+  /** What a vector operation gives, by its `v128`s, or `null` if that needs one lane at a time. */
+  private whole(ty: Concrete, op: Node): PushPart | null {
+    const { code, program } = this;
+    if (!program.isPacked(ty)) return null;
+    const size = program.layout(ty.of!).size, each = 16 / size, lanes = ty.count;
+    switch (op.k) {
+      case "EachLane": return this.wholeRvalue(op[0], ty.of!, lanes);
+      case "AllOnesIf": {
+        const v = op[0];
+        if (v.k === "Unary" && v[0].k === "IsNan") return this.wholeBinary({ k: "Ne" }, this.concrete(v[1]), v[2], v[2], lanes, size);
+        return v.k === "Binary" && ["Eq", "Ne", "Lt", "Le", "Gt", "Ge"].includes(v[0].k) ? this.wholeBinary(v[0], this.concrete(v[1]), v[2], v[3], lanes, size) : null;
+      }
+      case "LaneIndices":
+        return ty.of!.scalar[0] === "F" ? null : (part) => {
+          let bits = 0n;
+          for (let i = 0; i < each; i++) bits |= BigInt.asUintN(8 * size, BigInt(part * each + i)) << BigInt(8 * size * i);
+          code.constant("v128", bits);
+        };
+      case "Select": {
+        const mask = this.wholeMask(op[0], lanes, size), yes = this.wholeOf(op[1], lanes, size), no = this.wholeOf(op[2], lanes, size);
+        return mask && yes && no && ((part) => (yes(part), no(part), mask(part), code.vector("v128.bitselect")));
+      }
+      case "Shuffle": {
+        const [first, second] = [this.value(op[0]), this.value(op[1])], from: number[] = op[2];
+        const own = first.ty.count, a = this.wholeOf(op[0], own, size), b = this.wholeOf(op[1], own, size);
+        if (first.ty.k !== "simd" || second.ty.k !== "simd" || !a || !b) return null;
+        const push = (n: number) => (n < own / each ? a(n) : b(n - own / each));
+        const sources = Array.from({ length: lanes / each }, (_, part) => [...new Set(from.slice(part * each, (part + 1) * each).map((it) => Math.floor(it / each)))]);
+        if (sources.some((it) => it.length > 2)) return null;
+        return (part) => {
+          const used = sources[part];
+          push(used[0]);
+          push(used[1] ?? used[0]);
+          code.shuffle(from.slice(part * each, (part + 1) * each).flatMap((it) =>
+            Array.from({ length: size }, (_, i) => 16 * used.indexOf(Math.floor(it / each)) + (it % each) * size + i)));
+        };
+      }
+      case "Swizzle": {
+        if (size !== 1 || (op[0] ?? lanes) !== 16) return null;
+        const table = this.wholeOf(op[1], lanes, 1), indices = this.wholeOf(op[2], lanes, 1);
+        return table && indices && ((part) => (table(part), indices(part), code.vector("i8x16.swizzle")));
+      }
+      case "ToBools": {
+        const { k } = op[0], a = this.wholeOf(op[0][0], lanes, size);
+        if (!a || size !== 1 || k !== "TopBits") return null;
+        return (part) => (a(part), this.i32(7), code.vector("i8x16.shr_u"));
+      }
+      case "FromArray": case "Reinterpret": {
+        const value = this.value(op[0]);
+        return program.isPacked(value.ty) && program.layout(value.ty).size === size * lanes && !value.address ? value.push : null;
+      }
+    }
+    return null;
+  }
+
+  /** Folds that give the same in any order: halves the lanes until one is left. */
+  private foldWhole(op: Node, start: Value, vector: Node): boolean {
+    const { code, program } = this, lanes = this.value(vector), type = numberOf(start.ty);
+    const isBits = ["BitAnd", "BitOr", "BitXor"].includes(op.k);
+    if (!program.isPacked(lanes.ty) || type.kind !== "int" || type.width === 1 || op[0] === "Saturating") return false;
+    const size = program.layout(start.ty).size, { shape } = shapeOf(lanes.ty, size), push = this.wholeOf(vector, lanes.ty.count, size)!;
+    const names: Record<string, string> = { Add: "add", Mul: "mul", Min: type.signed ? "min_s" : "min_u", Max: type.signed ? "max_s" : "max_u" };
+    const name = isBits ? `v128.${op.k.slice(3).toLowerCase()}` : `${shape}.${names[op.k]}`;
+    if (!hasVectorOp(name)) return false;
+    lanes.flat!.leaves.forEach((_, part) => {
+      push(part);
+      if (part) code.vector(name);
+    });
+    const all = this.temp("v128");
+    for (let by = 8; by >= size; by /= 2) {
+      code.tee(all);
+      code.get(all);
+      code.get(all);
+      code.shuffle(Array.from({ length: 16 }, (_, i) => (i + by) % 16));
+      code.vector(name);
+    }
+    code.set(all);
+    const one = this.temp(type.val), pushOne = () => code.get(one);
+    code.get(all);
+    code.lane(`${shape}.extract${size < 4 ? (type.signed ? "_s" : "_u") : ""}`, 0);
+    code.set(one);
+    this.binary(op, start.ty, start, { ty: start.ty, flat: start.flat, push: pushOne, pushAll: pushOne, address: null });
+    return true;
+  }
+
   // ---- Vectors, one lane at a time
 
   private vector(target: number, op: Node) {
@@ -2269,8 +2513,22 @@ export class FunctionCompiler extends Emitter {
     const ty = this.typeOf(target);
     const flat = program.flat(ty);
     const count = ty.count;
+    const whole = this.whole(ty, op);
+    if (whole) {
+      flat!.leaves.forEach((_, part) => whole(part));
+      return this.setHome(target);
+    }
 
     const build = (lane: (i: number) => void) => {
+      if (program.isPacked(ty)) {
+        const { shape, count: each } = shapeOf(ty, program.layout(ty.of!).size);
+        for (let i = 0; i < count; i++) {
+          this.scoped(() => lane(i));
+          if (i % each) code.lane(`${shape}.replace`, i % each);
+          else code.vector(`${shape}.splat`);
+        }
+        return this.setHome(target);
+      }
       if (flat) {
         for (let i = 0; i < count; i++) lane(i);
         return this.setHome(target);
@@ -2359,6 +2617,7 @@ export class FunctionCompiler extends Emitter {
         });
       case "Fold": {
         const start = this.value(op[1]), lanes = this.value(op[2]);
+        if (this.foldWhole(op[0], start, op[2])) return this.setHome(target);
         const total = start.flat!.leaves.map((it) => this.temp(it));
         start.pushAll();
         this.setAll(total);
@@ -2385,7 +2644,31 @@ export class FunctionCompiler extends Emitter {
         this.load(ty, this.hold());
         return this.setHome(target);
       }
-      case "SetLane":
+      case "SetLane": {
+        const lanes = this.value(op[0]);
+        if (program.isPacked(ty) && !lanes.address) {
+          const { size } = program.layout(ty.of!), { shape, count: each } = shapeOf(ty, size), value = this.value(op[2]);
+          if (op[1].k !== "Copy") {
+            const index = Number(op[1][1]);
+            flat!.leaves.forEach((_, part) => {
+              lanes.push(part);
+              if (part !== Math.floor(index / each)) return;
+              value.pushAll();
+              code.lane(`${shape}.replace`, index % each);
+            });
+            return this.setHome(target);
+          }
+          const slot = this.slotFor(ty);
+          this.put(lanes, slot);
+          this.pushAddress(slot);
+          this.amount(this.value(op[1]), "i32");
+          this.i32(size);
+          code.op("i32.mul");
+          code.op("i32.add");
+          this.put(value, this.hold());
+          this.load(ty, slot);
+          return this.setHome(target);
+        }
         return build((i) => {
           const old = laneOf(op[0], i), value = this.value(op[2]);
           old.flat!.leaves.forEach((_, part) => {
@@ -2397,6 +2680,7 @@ export class FunctionCompiler extends Emitter {
             code.op("select");
           });
         });
+      }
       case "Shuffle":
         return build((i) => {
           const first = this.value(op[0]), from: number = op[2][i];
@@ -2444,6 +2728,19 @@ export class FunctionCompiler extends Emitter {
       case "ToBools": return build((i) => isActive(op[0], i));
       case "ToBitmask": {
         const lanes = this.value(op[0]);
+        const size = program.layout(lanes.ty.of!).size, push = program.isPacked(lanes.ty) && this.wholeOf(op[0], lanes.ty.count, size);
+        if (push) {
+          lanes.flat!.leaves.forEach((_, part) => {
+            push(part);
+            code.vector(`i${8 * size}x${16 / size}.bitmask`);
+            code.op("i64.extend_i32_u");
+            if (!part) return;
+            code.constant("i64", BigInt((16 / size) * part));
+            code.op("i64.shl");
+            code.op("i64.or");
+          });
+          return this.setHome(target);
+        }
         code.constant("i64", 0n);
         for (let i = 0; i < lanes.ty.count; i++) {
           topBit(this.fieldOf(lanes, 0, i));
@@ -2457,8 +2754,12 @@ export class FunctionCompiler extends Emitter {
       case "FromArray": case "ToArray": case "Reinterpret": {
         const value = this.value(op[0]);
         if (op.k !== "Reinterpret" && flat && value.flat) {
-          value.pushAll();
-          return this.setHome(target);
+          if (program.isPacked(ty) && !value.address) return build((i) => this.fieldOf(value, 0, i).pushAll());
+          if (!program.isPacked(ty)) {
+            if (!program.isPacked(value.ty)) value.pushAll();
+            else for (let i = 0; i < count; i++) this.fieldOf(value, 0, i).pushAll();
+            return this.setHome(target);
+          }
         }
         const { size } = program.layout(ty);
         const slot = value.address ?? this.slot(size, Math.max(program.layout(value.ty).align, program.layout(ty).align));

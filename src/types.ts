@@ -78,7 +78,11 @@ export class Program {
   private layouts = new Map<Concrete, Layout | null>();
   private flats = new Map<Concrete, Flat | null>();
 
-  constructor(crates: MirFile[]) {
+  /** Whether vectors are kept in wasm's `v128`, and not in a local for each lane. */
+  readonly packs: boolean;
+
+  constructor(crates: MirFile[], simd = true) {
+    this.packs = simd;
     for (const crate of crates) {
       for (const f of crate.functions) this.functions.set(f.id, f);
       for (const d of crate.declarations) this.declarations.set(d.id, d);
@@ -261,6 +265,13 @@ export class Program {
 
   // ---- Wasm locals
 
+  /** Whether a type is a vector that takes one or more whole `v128`s. */
+  isPacked(ty: Concrete): boolean {
+    if (ty.k !== "simd" || !this.packs || ty.of!.k !== "scalar") return false;
+    const { size } = this.layout(ty);
+    return size >= 16 && size <= 64 && this.layout(ty.of!).size <= 8;
+  }
+
   /** `null` for a type that is kept in memory. */
   flat(ty: Concrete): Flat | null {
     let made = this.flats.get(ty);
@@ -276,6 +287,8 @@ export class Program {
       if (size === 1 || size === 2 || size === 4) return { leaves: ["i32"], fields: [] };
       return size % 8 === 0 && size <= 32 ? { leaves: Array(size / 8).fill("i64"), fields: [] } : null;
     }
+    // Its lanes aren't leaves, so `Emitter.fieldOf` takes them out.
+    if (this.isPacked(ty)) return { leaves: Array(this.layout(ty).size / 16).fill("v128"), fields: [[]] };
     if ((ty.k === "array" || ty.k === "simd") && ty.count > MAX_LEAVES && this.layout(ty).size > 0) return null;
     if (ty.k === "array" && this.layout(ty).size === 0) return { leaves: [], fields: [Array(Math.min(ty.count, 1)).fill([])] };
 

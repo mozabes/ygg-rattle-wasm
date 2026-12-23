@@ -16,6 +16,8 @@ const USAGE = `Compiles Rattle to WebAssembly.
   --no-threads        never do that, so starting a thread or waiting for a socket fails
   --max-memory MIB    the most that a program with threads can take (1024, or 4096 for run)
   --stack KIB         the main thread's stack in memory (1024, or 8192 for run)
+  --no-simd           use no wasm vectors, for browsers from before 2023
+  --no-names          leave out what functions are called, for a smaller file
   --export-all        export every function that isn't generic
   --missing           with run, say which functions need something that isn't supported
 `;
@@ -40,6 +42,8 @@ function parse(words: string[]) {
     else if (word === "--no-threads") options.threads = false;
     else if (word === "--max-memory") options.maxMemory = count() * 2 ** 20;
     else if (word === "--stack") options.stackSize = count() * 1024;
+    else if (word === "--no-names") options.names = false;
+    else if (word === "--no-simd") options.simd = false;
     else if (word === "--export-all") options.exportAll = true;
     else if (word === "--missing") showMissing = true;
     else if (word.startsWith("--")) fail(`there is no option ${word}`);

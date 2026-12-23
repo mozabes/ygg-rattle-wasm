@@ -34,7 +34,7 @@
     "build:examples": "for it in threads files echo in-page triangle; do npm run -s build -- examples/$it.rt || exit 1; done",
     "typecheck": "tsc -p .",
     "test": "node --experimental-strip-types --no-warnings --test test/*.test.ts",
-    "test:host": "node --experimental-strip-types --no-warnings --test test/host.test.ts test/page.test.ts",
+    "test:host": "node --experimental-strip-types --no-warnings --test test/module.test.ts test/host.test.ts test/page.test.ts",
     "programs": "node --experimental-strip-types --no-warnings test/rattle-programs.ts",
     "fixtures": "node --experimental-strip-types --no-warnings test/make-fixtures.ts"
   },

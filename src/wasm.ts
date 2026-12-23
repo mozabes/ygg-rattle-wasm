@@ -1,9 +1,10 @@
 // The parts of wasm's binary format that the compiler writes.
 
-import { tidy } from "./tidy.ts";
+import { merge } from "./merge.ts";
+import { encode, tidy, type Tidied } from "./tidy.ts";
 
-export type ValType = "i32" | "i64" | "f32" | "f64";
-const VAL: Record<ValType, number> = { i32: 0x7f, i64: 0x7e, f32: 0x7d, f64: 0x7c };
+export type ValType = "i32" | "i64" | "f32" | "f64" | "v128";
+export const VAL: Record<ValType, number> = { i32: 0x7f, i64: 0x7e, f32: 0x7d, f64: 0x7c, v128: 0x7b };
 
 export function unsigned(n: number | bigint): number[] {
   let rest = BigInt(n);
@@ -59,6 +60,50 @@ export type Op = keyof typeof OPS;
 
 const TRUNC_SAT = ["i32_f32_s", "i32_f32_u", "i32_f64_s", "i32_f64_u", "i64_f32_s", "i64_f32_u", "i64_f64_s", "i64_f64_u"];
 
+/** Operations on vectors that take only values from the stack: their numbers, and how many they take. */
+const VECTOR_OPS: Record<string, [number: number, pops: number]> = {
+  "i8x16.swizzle": [14, 2], "i8x16.splat": [15, 1], "i16x8.splat": [16, 1], "i32x4.splat": [17, 1], "i64x2.splat": [18, 1], "f32x4.splat": [19, 1], "f64x2.splat": [20, 1],
+  "v128.not": [77, 1], "v128.and": [78, 2], "v128.andnot": [79, 2], "v128.or": [80, 2], "v128.xor": [81, 2], "v128.bitselect": [82, 3],
+  "i8x16.bitmask": [100, 1], "i16x8.bitmask": [132, 1], "i32x4.bitmask": [164, 1], "i64x2.bitmask": [196, 1], "i8x16.popcnt": [98, 1],
+  "f32x4.ceil": [103, 1], "f32x4.floor": [104, 1], "f32x4.trunc": [105, 1], "f32x4.nearest": [106, 1],
+  "f64x2.ceil": [116, 1], "f64x2.floor": [117, 1], "f64x2.trunc": [122, 1], "f64x2.nearest": [148, 1],
+  "i32x4.trunc_sat_f32x4_s": [248, 1], "i32x4.trunc_sat_f32x4_u": [249, 1], "f32x4.convert_i32x4_s": [250, 1], "f32x4.convert_i32x4_u": [251, 1],
+};
+const inOrder = (shape: string, first: number, names: string, pops: number) => names.split(" ").forEach((it, i) => it !== "-" && (VECTOR_OPS[`${shape}.${it}`] = [first + i, pops]));
+const COMPARISONS = "eq ne lt_s lt_u gt_s gt_u le_s le_u ge_s ge_u";
+inOrder("i8x16", 35, COMPARISONS, 2), inOrder("i16x8", 45, COMPARISONS, 2), inOrder("i32x4", 55, COMPARISONS, 2), inOrder("i64x2", 214, "eq ne lt_s gt_s le_s ge_s", 2);
+inOrder("f32x4", 65, "eq ne lt gt le ge", 2), inOrder("f64x2", 71, "eq ne lt gt le ge", 2);
+inOrder("i8x16", 107, "shl shr_s shr_u add add_sat_s add_sat_u sub sub_sat_s sub_sat_u", 2), inOrder("i8x16", 118, "min_s min_u max_s max_u", 2);
+inOrder("i16x8", 139, "shl shr_s shr_u add add_sat_s add_sat_u sub sub_sat_s sub_sat_u - mul min_s min_u max_s max_u", 2);
+inOrder("i32x4", 171, "shl shr_s shr_u add - - sub - - - mul min_s min_u max_s max_u", 2), inOrder("i64x2", 203, "shl shr_s shr_u add - - sub - - - mul", 2);
+["i8x16", "i16x8", "i32x4", "i64x2"].forEach((it, i) => inOrder(it, 96 + 32 * i, "abs neg", 1));
+inOrder("f32x4", 224, "abs neg - sqrt", 1), inOrder("f32x4", 228, "add sub mul div min max", 2);
+inOrder("f64x2", 236, "abs neg - sqrt", 1), inOrder("f64x2", 240, "add sub mul div min max", 2);
+[["i16x8", "i8x16"], ["i32x4", "i16x8"], ["i64x2", "i32x4"]].forEach(([wide, narrow], i) =>
+  inOrder(wide, 135 + 32 * i, `extend_low_${narrow}_s extend_high_${narrow}_s extend_low_${narrow}_u extend_high_${narrow}_u`, 1));
+const VECTOR_POPS = new Map(Object.values(VECTOR_OPS));
+/** The operations that come with a lane's number. */
+const LANES: Record<string, [number: number, pops: number]> = {
+  "i8x16.extract_s": [21, 1], "i8x16.extract_u": [22, 1], "i8x16.replace": [23, 2], "i16x8.extract_s": [24, 1], "i16x8.extract_u": [25, 1], "i16x8.replace": [26, 2],
+  "i32x4.extract": [27, 1], "i32x4.replace": [28, 2], "i64x2.extract": [29, 1], "i64x2.replace": [30, 2],
+  "f32x4.extract": [31, 1], "f32x4.replace": [32, 2], "f64x2.extract": [33, 1], "f64x2.replace": [34, 2],
+};
+const LANE_POPS = new Map(Object.values(LANES));
+export const VECTOR_NAMES = Object.keys(VECTOR_OPS), LANE_NAMES = Object.keys(LANES);
+export const hasVectorOp = (name: string) => name in VECTOR_OPS;
+/** What follows a vector operation's number, and how many values it takes. Only the store gives none. */
+export function vectorShape(number: number): { imm: "memory" | number; pops: number } {
+  if (number === 0) return { imm: "memory", pops: 1 };
+  if (number === 11) return { imm: "memory", pops: 2 };
+  if (number === 12) return { imm: 16, pops: 0 };
+  if (number === 13) return { imm: 16, pops: 2 };
+  const lane = LANE_POPS.get(number);
+  if (lane) return { imm: 1, pops: lane };
+  const pops = VECTOR_POPS.get(number);
+  if (!pops) throw new Error(`no such vector operation: ${number}`);
+  return { imm: 0, pops };
+}
+
 /** The first of each group of atomic operations. A group has one for each size. */
 const ATOMICS = { load: 0x10, store: 0x17, add: 0x1e, sub: 0x25, and: 0x2c, or: 0x33, xor: 0x3a, exchange: 0x41, compareExchange: 0x48 };
 export type AtomicOp = keyof typeof ATOMICS;
@@ -66,11 +111,11 @@ export type AtomicOp = keyof typeof ATOMICS;
 /** The load or store of each size, and the largest alignment that it can expect. */
 const LOADS = {
   i32: { 1: [0x2d, 0], 2: [0x2f, 1], 4: [0x28, 2] }, i64: { 8: [0x29, 3] }, f32: { 4: [0x2a, 2] }, f64: { 8: [0x2b, 3] },
-} as Record<ValType, Record<number, [op: number, align: number]>>;
+} as Record<string, Record<number, [op: number, align: number]>>;
 const SIGNED_LOADS: Record<number, [op: number, align: number]> = { 1: [0x2c, 0], 2: [0x2e, 1], 4: [0x28, 2] };
 const STORES = {
   i32: { 1: [0x3a, 0], 2: [0x3b, 1], 4: [0x36, 2] }, i64: { 8: [0x37, 3] }, f32: { 4: [0x38, 2] }, f64: { 8: [0x39, 3] },
-} as Record<ValType, Record<number, [op: number, align: number]>>;
+} as Record<string, Record<number, [op: number, align: number]>>;
 
 /** Global 0 is the top of the stack in memory. Where there are threads, each has its own of these too. */
 export const STACK_TOP = 0, THREAD_LOCALS = 1, STACK_LIMIT = 2;
@@ -127,11 +172,13 @@ export class Code {
   }
   /** Takes an address, and gives a value of this many bytes there. */
   load(type: ValType, size: number, offset: number, isSigned = false) {
+    if (type === "v128") return void this.bytes.push(0xfd, 0, 4, ...unsigned(offset));
     const [op, align] = isSigned && type === "i32" ? SIGNED_LOADS[size] : LOADS[type][size];
     this.bytes.push(op, align, ...unsigned(offset));
   }
   /** Takes an address and a value. */
   store(type: ValType, size: number, offset: number) {
+    if (type === "v128") return void this.bytes.push(0xfd, 11, 4, ...unsigned(offset));
     const [op, align] = STORES[type][size];
     this.bytes.push(op, align, ...unsigned(offset));
   }
@@ -165,8 +212,25 @@ export class Code {
   truncSat(to: "i32" | "i64", from: "f32" | "f64", isSigned: boolean) {
     this.bytes.push(0xfc, TRUNC_SAT.indexOf(`${to}_${from}_${isSigned ? "s" : "u"}`));
   }
+  vector(name: string) {
+    this.bytes.push(0xfd, ...unsigned(VECTOR_OPS[name][0]));
+  }
+  /** Takes a lane out, or puts one in. */
+  lane(name: string, index: number) {
+    this.bytes.push(0xfd, LANES[name][0], index);
+  }
+  /** Takes two vectors, and gives the bytes with these numbers among those of both. */
+  shuffle(from: number[]) {
+    this.bytes.push(0xfd, 13, ...from);
+  }
   /** A constant from its bits. */
   constant(type: ValType, bits: bigint) {
+    if (type === "v128") {
+      const bytes = Array.from({ length: 16 }, (_, i) => Number((bits >> BigInt(8 * i)) & 255n));
+      if (bytes.some((it) => it !== bytes[0])) return void this.bytes.push(0xfd, 12, ...bytes);
+      this.constant("i32", BigInt(bytes[0] << 24 >> 24));
+      return this.vector("i8x16.splat");
+    }
     if (type === "i32") this.bytes.push(0x41, ...signed(BigInt.asIntN(32, bits)));
     else if (type === "i64") this.bytes.push(0x42, ...signed(BigInt.asIntN(64, bits)));
     else {
@@ -203,6 +267,7 @@ export class Code {
 }
 
 export type WasmFunction = FunctionType & { name: string; locals: ValType[]; code: number[] };
+export type TidyFunction = FunctionType & { name: string } & Tidied;
 export type Module = {
   types: FunctionType[];
   imports: (FunctionType & { module: string; name: string })[];
@@ -219,6 +284,7 @@ export type Module = {
   shared: { maxPages: number } | null;
   /** What the host has to know, which goes in a section named `rattle`. */
   notes: object | null;
+  hasNames: boolean;
 };
 
 /** Bytes that grow, since a module is too long to spread into calls. */
@@ -260,8 +326,9 @@ export const typeKey = (t: FunctionType) => `${t.parameters}>${t.results}`;
 const PAGE = 65536;
 
 export function writeModule(module: Module): Uint8Array {
-  const { imports } = module, all = [...imports, ...module.functions];
-  const functions = module.functions.map((it) => ({ ...it, ...tidy(it.code, it, it.locals, { types: module.types, ofFunction: (i) => all[i] }) }));
+  const { imports } = module, every = [...imports, ...module.functions];
+  const tidied = module.functions.map((it): TidyFunction => ({ ...it, ...tidy(it.code, it, it.locals, { types: module.types, ofFunction: (i) => every[i] }) }));
+  const { functions, numberOf } = merge(tidied, imports.length, [...module.table, ...module.exports.map(([, index]) => index)]);
   const typeIndex = new Map(module.types.map((t, i) => [typeKey(t), i]));
   const typeOf = (t: FunctionType) => {
     const found = typeIndex.get(typeKey(t));
@@ -297,12 +364,12 @@ export function writeModule(module: Module): Uint8Array {
     to.add(unsigned(module.exports.length + 2 + globals.length));
     to.text("memory").add([2, 0]).text("table").add([1, 0]);
     globals.forEach((name, i) => to.text(name).add([3, i]));
-    for (const [name, index] of module.exports) to.text(name).add([0]).add(unsigned(index));
+    for (const [name, index] of module.exports) to.text(name).add([0]).add(unsigned(numberOf(index)));
   });
   if (module.table.length) {
     out.section(9, (to) => {
       to.add([1, 0, 0x41, 1, 0x0b]);
-      to.each(module.table, (it) => to.add(unsigned(it)));
+      to.each(module.table, (it) => to.add(unsigned(numberOf(it))));
     });
   }
   if (shared) out.section(12, (to) => to.add(unsigned(module.data.length)));
@@ -315,7 +382,7 @@ export function writeModule(module: Module): Uint8Array {
       else runs.push([1, local]);
     }
     body.each(runs, ([count, type]) => body.add(unsigned(count)).add([VAL[type]]));
-    to.sized(body.add(f.code));
+    to.sized(body.add(encode(f.code)));
   }));
   if (shared) out.section(11, (to) => to.each(module.data, (it) => to.add([1]).add(unsigned(it.bytes.length)).add(it.bytes)));
   else if (module.data.length) {
@@ -323,7 +390,7 @@ export function writeModule(module: Module): Uint8Array {
       to.add([0, 0x41]).add(signed(BigInt(it.at))).add([0x0b]).add(unsigned(it.bytes.length)).add(it.bytes)));
   }
   if (module.notes) out.section(0, (to) => to.text("rattle").add(new TextEncoder().encode(JSON.stringify(module.notes))));
-  out.section(0, (to) => {
+  if (module.hasNames) out.section(0, (to) => {
     const names = new Bytes();
     names.each([...imports, ...functions], (it, i) => names.add(unsigned(i)).text(it.name));
     to.text("name").add([1]).sized(names);

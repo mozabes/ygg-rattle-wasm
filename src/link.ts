@@ -18,6 +18,10 @@ export type Options = {
   threads?: boolean;
   /** The most memory that a program with threads can take, in bytes. It has to be known from the start. */
   maxMemory?: number;
+  /** Whether to use wasm's vectors, which every browser has since 2023. If not, each lane is a number of its own. */
+  simd?: boolean;
+  /** Whether the file says what its functions are called, which errors and profilers show. */
+  names?: boolean;
 };
 export type Compiled = {
   bytes: Uint8Array;
@@ -488,7 +492,7 @@ export class Linker {
       functions: functions.map((it) => ({ ...it, code: it.code() })),
       table: this.table.map(at), exports: exports.map(([name, index]) => [name, index()]),
       stackTop: this.stackTop, data: this.data, dataEnd: this.dataEnd,
-      shared, notes: Object.keys(notes).length ? notes : null,
+      shared, notes: Object.keys(notes).length ? notes : null, hasNames: options.names ?? true,
     });
     return { bytes, missing: this.missing, functionCount: functions.length, threads: this.shared };
   }
@@ -507,7 +511,7 @@ export class Linker {
 
 /** Compiles what the last crate exports, and all that it uses in the others. */
 export function compile(crates: MirFile[], options: Options = {}): Compiled {
-  const program = new Program(crates);
+  const program = new Program(crates, options.simd);
   let expected = new Map<Id, Set<Concrete>>(), { threads } = options;
   for (let tries = 0; tries < 20; tries++) {
     const linker = new Linker(crates, { ...options, threads }, program, expected);
