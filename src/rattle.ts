@@ -94,7 +94,7 @@ function runtimeFile(): string {
 /** Whether any of a program's files names the crate. */
 function usesWeb(source: string): boolean {
   const folder = dirname(source);
-  const files = /^(main|lib)\.r[ts]$/.test(basename(source)) ? readdirSync(folder, { recursive: true, encoding: "utf8" }).map((it) => join(folder, it)) : [source];
+  const files = /^(pub )?mod \w+;/m.test(readFileSync(source, "utf8")) ? readdirSync(folder, { recursive: true, encoding: "utf8" }).map((it) => join(folder, it)) : [source];
   return files.some((it) => /\.r[ts]$/.test(it) && readFileSync(it, "utf8").includes("ygg_web"));
 }
 
