@@ -213,8 +213,7 @@ pub fn signed_from_float(x: u64) -> (u64, u64) {
     } else { negate_if(is_negative(x), low, high) }
 }
 
-/// `a * b + c`, rounded once. The method is that of musl's `fma`: an exact product, a sum that keeps
-/// one bit for all that it drops, and one conversion.
+/// `a * b + c`, rounded once.
 pub mod fused {
     #![dialect(Rust)]
 
@@ -250,9 +249,48 @@ pub mod fused {
     fn signed(m: u64, negative: bool) -> f64 { if negative { -(m as f64) } else { m as f64 } }
 
     pub fn mul_add(x: u64, y: u64, z: u64) -> u64 {
-        exact(f64::from_bits(x), f64::from_bits(y), f64::from_bits(z)).to_bits()
+        let (x, y, z) = (f64::from_bits(x), f64::from_bits(y), f64::from_bits(z));
+        let product = x * y;
+        let (size, other) = (product.abs(), z.abs());
+        // Within these sizes nothing that `quick` does can overflow or lose a bit.
+        if x.abs() < 1e150 && y.abs() < 1e150 && size < 1e290 && size > 1e-250 && other < 1e290 && (other > 1e-250 || z == 0.0) {
+            quick(x, y, z, product).to_bits()
+        } else {
+            exact(x, y, z).to_bits()
+        }
     }
 
+    /// Boldo and Melquiond's method: the product and the sums are kept as pairs that are exact, and the
+    /// small parts are added to an odd last bit, so that the last addition is the only one that rounds.
+    /// It is one long function because a pair that a call returns goes through memory.
+    fn quick(x: f64, y: f64, z: f64, product: f64) -> f64 {
+        // The high and the low half of each factor's bits, and from them what the product lost.
+        let t = 134217729.0 * x;
+        let a = t - (t - x);
+        let b = x - a;
+        let t = 134217729.0 * y;
+        let c = t - (t - y);
+        let d = y - c;
+        let low = b * d - (((product - a * c) - b * c) - a * d);
+        // Three sums, each with what rounding took from it.
+        let middle = z + low;
+        let t = middle - z;
+        let small = (z - (middle - t)) + (low - t);
+        let high = product + middle;
+        let t = high - product;
+        let rest = (product - (high - t)) + (middle - t);
+        let tail = small + rest;
+        let t = tail - small;
+        let error = (small - (tail - t)) + (rest - t);
+        let mut bits = tail.to_bits();
+        if error != 0.0 && bits & 1 == 0 {
+            if (error > 0.0) == (tail > 0.0) { bits += 1; } else { bits -= 1; }
+        }
+        high + f64::from_bits(bits)
+    }
+
+    /// For all sizes. The method is that of musl's `fma`: an exact product, a sum that keeps one bit
+    /// for all that it drops, and one conversion.
     fn exact(x: f64, y: f64, z: f64) -> f64 {
         let (a, b, c) = (parts(x), parts(y), parts(z));
         if a.e >= SPECIAL || b.e >= SPECIAL { return x * y + z; }
