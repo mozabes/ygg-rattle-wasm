@@ -32,6 +32,9 @@ function numberOf(ty: Concrete): Number_ {
   return int(Number(ty.scalar.slice(1)), ty.scalar[0] === "I");
 }
 
+/** The statements whose first field is the local that they assign. */
+const ASSIGNS = new Set(["Assign", "Vector", "Bulk", "Call", "ReadConstant", "WithStorage"]);
+
 /** Whether a local appears anywhere in this part of the MIR. */
 function mentions(node: any, local: number): boolean {
   if (Array.isArray(node)) return node.some((it) => mentions(it, local));
@@ -40,14 +43,52 @@ function mentions(node: any, local: number): boolean {
   return Object.values(node).some((it) => typeof it === "object" && mentions(it, local));
 }
 
-const MOST_STATEMENTS = 24, MOST_NESTED = 10, MOST_INLINED = 3000, MOST_ROOM = 128;
+/** An operation on integers that are known, or on one that settles it alone. */
+function foldBinary(op: Node, type: { width: number; signed: boolean }, a: bigint | null, b: bigint | null): bigint | null {
+  if (op.k === "BitAnd" && (a === 0n || b === 0n)) return 0n;
+  if (type.width === 1 && op.k === "BitOr" && (a === 1n || b === 1n)) return 1n;
+  if (a === null || b === null) return null;
+  const signed = (it: bigint) => (type.signed ? BigInt.asIntN(type.width, it) : it);
+  const [x, y] = [signed(a), signed(b)];
+  const is = (test: boolean) => (test ? 1n : 0n);
+  switch (op.k) {
+    case "Eq": return is(x === y);
+    case "Ne": return is(x !== y);
+    case "Lt": return is(x < y);
+    case "Le": return is(x <= y);
+    case "Gt": return is(x > y);
+    case "Ge": return is(x >= y);
+    case "BitAnd": return a & b;
+    case "BitOr": return a | b;
+    case "BitXor": return a ^ b;
+  }
+  if (op[0] === "Saturating") return null;
+  switch (op.k) {
+    case "Add": return BigInt.asUintN(type.width, x + y);
+    case "Sub": return BigInt.asUintN(type.width, x - y);
+    case "Mul": return BigInt.asUintN(type.width, x * y);
+  }
+  return null;
+}
+
+/** The locals that this part of the MIR reads or assigns. */
+function mentioned(node: any, all = new Set<number>()): Set<number> {
+  if (Array.isArray(node)) node.forEach((it) => mentioned(it, all));
+  else if (node && typeof node === "object") {
+    if (node.k === "Copy" || ASSIGNS.has(node.k)) all.add(node[0]);
+    Object.values(node).forEach((it) => typeof it === "object" && mentioned(it, all));
+  }
+  return all;
+}
+
+const MOST_STATEMENTS = 24, MOST_IN_LOOP = 80, MOST_NESTED = 10, MOST_INLINED = 3000, MOST_ROOM = 128;
 const sizes = new WeakMap<Fn, number>();
 /** How many statements a function has, or `Infinity` if its body can't be put in place of a call. */
 function sizeOf(fn: Fn): number {
   const count = (body: Node[]): number => body.reduce((sum, s) => {
     switch (s.k) {
-      // A local that is reused could lose what an earlier turn of a loop left in it.
-      case "Loop": case "WithWitness": case "Label": return Infinity;
+      case "WithWitness": case "Label": return Infinity;
+      case "Loop": return sum + 1 + count(s[0]);
       case "Block": return sum + count(s[0]);
       case "WithStorage": return sum + 1 + count(s[2]);
       case "Cond": return sum + 1 + count(s[1]) + count(s[2]);
@@ -69,7 +110,9 @@ type Inlined = {
   /** How many wasm labels are around the block that a `Return` leaves. */
   labels: number;
   target: Home;
-  /** What is free again after it. Only other inlined functions use those, so that no loop is around. */
+  /** The number that every `Return` so far gives, or `null` if they differ or it isn't known. */
+  gives?: bigint | null;
+  /** What is free again after it, for other inlined functions. */
   locals: [ValType, number][];
   slots: { at: Address; size: number; align: number }[];
 };
@@ -89,9 +132,22 @@ export class FunctionCompiler extends Emitter {
   private homes = new Map<number, Home>();
   private inlined: Inlined | null = null;
   private inlinedStatements = 0;
+  /** How many loops are around this point, also those around a call that this stands in place of. */
+  private loops = 0;
+  /** Whether this point only leads to an abort. */
+  private isCold = false;
   private spareLocals: Record<ValType, number[]> = { i32: [], i64: [], f32: [], f64: [] };
   private spareSlots: Inlined["slots"] = [];
+  /** The variables that something assigns, and those that more than one statement does. */
   private assigned = new Set<number>();
+  private reassigned = new Set<number>();
+  /**
+   * What a variable that is assigned once stands for, if that takes no code: a constant, another such
+   * variable, or parts of some. It is assigned before each use, so all of these are still the same there.
+   */
+  private standsFor = new Map<number, Value>();
+  /** In code that is copied for each witness, only the variables from here on belong to one copy. */
+  private ownFrom = 0;
   private outPointer = -1;
   /** The wasm labels around this point. `Exit` counts only those of MIR's blocks and loops. */
   private labels: boolean[] = [];
@@ -145,7 +201,10 @@ export class FunctionCompiler extends Emitter {
 
   private findAssigned(body: Node[]) {
     for (const s of body) {
-      if (["Assign", "Vector", "Bulk", "Call", "ReadConstant", "WithStorage"].includes(s.k)) this.assigned.add(s[0]);
+      if (ASSIGNS.has(s.k)) {
+        if (this.assigned.has(s[0]) || s[0] < this.fn.parameters.length) this.reassigned.add(s[0]);
+        this.assigned.add(s[0]);
+      }
       if (s.k === "WithStorage") this.findAssigned(s[2]);
       else if (s.k === "Cond") [s[1], s[2]].forEach((it) => this.findAssigned(it));
       else if (s.k === "Switch") [...s[1].map((it: any) => it.body), s[2]].forEach((it) => this.findAssigned(it));
@@ -221,23 +280,107 @@ export class FunctionCompiler extends Emitter {
   value(o: Node): Value {
     if (o.k === "Copy") {
       const ty = this.typeOf(o[0]);
-      const home = this.home(o[0]);
-      const whole = "locals" in home ? this.inLocals(ty, this.program.flat(ty)!, home.locals) : this.inMemory(ty, home.address);
+      const known = this.standsFor.get(o[0]);
+      const home = known ? null : this.home(o[0]);
+      const whole = !home ? known! : "locals" in home ? this.inLocals(ty, this.program.flat(ty)!, home.locals) : this.inMemory(ty, home.address);
       return this.lane && ty.k === "simd" && ty.count === this.lane.count ? this.fieldOf(whole, 0, this.lane.index) : whole;
     }
     const ty = this.concrete(o[0]);
     const flat = this.program.flat(ty);
     // The only constant of a type that isn't a scalar is an uninitialized one.
     if (!flat) return { ty, flat, push: () => {}, pushAll: () => {}, address: this.slotFor(ty) };
+    return this.constant(ty, o[1]);
+  }
+  private constant(ty: Concrete, all: bigint): Value {
+    const flat = this.program.flat(ty)!;
+    const bits = (i: number) => BigInt.asUintN(64, all >> BigInt(64 * i));
     const push = (i: number) => {
-      let bits = BigInt.asUintN(64, o[1] >> BigInt(64 * i));
+      let own = bits(i);
       if (flat.leaves[i] === "i32") {
         const type = ty.k === "scalar" ? numberOf(ty) : null;
-        if (type?.kind === "int" && type.signed) bits = BigInt.asIntN(type.width, bits);
+        if (type?.kind === "int" && type.signed) own = BigInt.asIntN(type.width, own);
       }
-      this.code.constant(flat.leaves[i], bits);
+      this.code.constant(flat.leaves[i], own);
     };
-    return { ty, flat, push, pushAll: () => flat.leaves.forEach((_, i) => push(i)), address: null };
+    return { ty, flat, push, pushAll: () => flat.leaves.forEach((_, i) => push(i)), address: null, bits };
+  }
+  /** An integer of up to 64 bits that is known here, without its sign. */
+  private known(value: Value): bigint | null {
+    if (value.ty.k !== "scalar" || value.flat?.leaves.length !== 1) return null;
+    const type = numberOf(value.ty);
+    const bits = type.kind === "int" ? value.bits?.(0) : undefined;
+    return bits === undefined ? null : BigInt.asUintN(type.kind === "int" ? type.width : 64, bits);
+  }
+  /** Whether what this operand says stays true for as long as anything may use it. */
+  private isSteady(o: Node): boolean {
+    return o.k !== "Copy" || !this.reassigned.has(o[0]);
+  }
+  /** What an expression gives, if that takes no code. */
+  private withoutCode(v: Node, ty: Concrete): Value | null {
+    const steady = (o: Node): Value | null => {
+      if (!this.isSteady(o)) return null;
+      const value = this.value(o);
+      return value.flat && value.address ? null : value;
+    };
+    const word = (n: number | bigint) => this.constant(ty, BigInt(n));
+    switch (v.k) {
+      case "Operand": return steady(v[0]);
+      case "Extract": {
+        const from = steady(v[0]);
+        const field = from && this.fieldOf(from, v[1], v[2]);
+        return field && !(field.flat && field.address) ? field : null;
+      }
+      case "Construct": {
+        const flat = this.program.flat(ty);
+        if (!flat || flat.leaves.length === 0) return null;
+        const from: [Value, number][] = [];
+        for (const [i, o] of (v[2] as Node[]).entries()) {
+          const value = steady(o);
+          if (!value?.flat) return null;
+          (flat.fields[v[1]][i] ?? []).forEach((leaf, n) => (from[leaf] = [value, n]));
+        }
+        const hasTag = this.program.variantCount(ty) > 1;
+        const push = (leaf: number) => {
+          if (hasTag && !leaf) this.i32(v[1]);
+          else if (from[leaf]) from[leaf][0].push(from[leaf][1]);
+          else this.code.constant(flat.leaves[leaf], 0n);
+        };
+        const bits = (leaf: number) => (hasTag && !leaf ? BigInt(v[1]) : from[leaf] ? from[leaf][0].bits?.(from[leaf][1]) : 0n);
+        return { ty, flat, push, pushAll: () => flat.leaves.forEach((_, i) => push(i)), address: null, bits };
+      }
+      case "VariantOf": {
+        const from = steady(v[0]);
+        if (!from) return null;
+        if (this.program.variantCount(from.ty) <= 1) return word(0);
+        const tag = from.flat ? from.bits?.(0) : undefined;
+        return tag === undefined ? null : word(tag);
+      }
+      case "SizeOf": return word(this.program.layout(this.concrete(v[0])).size);
+      case "AlignOf": return word(this.program.layout(this.concrete(v[0])).align);
+      case "SizeFrom": case "AlignFrom":
+        return v[0].k === "Known" ? word(this.program.layout(this.env.get(v[0][0]))[v.k === "SizeFrom" ? "size" : "align"]) : null;
+      case "ConstValue": return word(this.env.get(v[0]).value);
+      case "IsSame": return v[0].k === "Known" && v[1].k === "Known" ? word(this.env.get(v[0][0]) === this.env.get(v[1][0]) ? 1 : 0) : null;
+      case "Unary": {
+        const a = v[0].k === "Not" ? this.known(this.value(v[2])) : null;
+        const type = a === null ? null : numberOf(this.concrete(v[1]));
+        return type?.kind === "int" ? word(BigInt.asUintN(type.width, ~a!)) : null;
+      }
+      case "Binary": {
+        const type = numberOf(this.concrete(v[1]));
+        if (type.kind !== "int" || type.width > 64) return null;
+        const a = this.known(this.value(v[2])), b = this.known(this.value(v[3]));
+        const found = foldBinary(v[0], type, a, b);
+        return found === null ? null : word(found);
+      }
+      case "Cast": case "TruncatingCast": {
+        const from = numberOf(this.concrete(v[0])), to = numberOf(this.concrete(v[1]));
+        if (from.kind !== "int" || to.kind !== "int" || from.width > 64 || to.width > 64) return null;
+        const a = this.known(this.value(v[2]));
+        return a === null ? null : word(BigInt.asUintN(to.width, from.signed ? BigInt.asIntN(from.width, a) : a));
+      }
+    }
+    return null;
   }
   operand(o: Node) {
     const value = this.value(o);
@@ -264,6 +407,9 @@ export class FunctionCompiler extends Emitter {
         offset += Number(this.signedConstant(o)) * size;
         return;
       }
+      const known = this.known(this.value(o));
+      // An index is a word, and a huge one is a step back.
+      if (known !== null) return void (offset += Number(BigInt.asIntN(64, known)) * size);
       if (as === "i32") this.word(o);
       else this.operand(o);
       if (size !== 1) {
@@ -319,15 +465,15 @@ export class FunctionCompiler extends Emitter {
     if (arg.k === "FromTable") return own;
     return { push: () => { own.push(); this.code.load("i64", 8, TABLE.part(arg[1])); this.code.op("i32.wrap_i64"); }, offset: 0 };
   }
-  private known(args: Node[]): Concrete[] {
+  private knownArgs(args: Node[]): Concrete[] {
     return args.map((it) => (it.k === "Known" ? this.env.get(it[0]) : unsupported("a generic argument from a table")));
   }
   /** The function that is meant, if it is known here. */
   private callee(ref: Node) {
-    if (ref.k === "Function") return { id: ref[0], args: this.known(ref[1]) };
+    if (ref.k === "Function") return { id: ref[0], args: this.knownArgs(ref[1]) };
     if (ref.k !== "Method" || ref[0].k !== "Known") return null;
     const { id, args } = this.program.method(this.env.get(ref[0][0]), ref[1], ref[2]);
-    return { id, args: [...args, ...this.known(ref[3])] };
+    return { id, args: [...args, ...this.knownArgs(ref[3])] };
   }
   /** Pushes a pointer to a function that is known only as this runs. */
   private pushCallee(ref: Node) {
@@ -340,11 +486,19 @@ export class FunctionCompiler extends Emitter {
 
   // ---- Statements
 
-  body(statements: Node[]) {
+  /** Returns whether it surely leaves, so that what follows is never reached. */
+  body(statements: Node[]): boolean {
+    const wasCold = this.isCold;
+    const last = statements.at(-1)?.k;
+    if (last === "Abort" || last === "Unreachable") this.isCold = true;
     for (const s of statements) {
-      this.scoped(() => this.statement(s));
-      if (["Exit", "Return", "Unreachable", "Abort"].includes(s.k)) return;
+      if (this.scoped(() => this.statement(s)) || ["Exit", "Return", "Unreachable", "Abort"].includes(s.k)) {
+        this.isCold = wasCold;
+        return true;
+      }
     }
+    this.isCold = wasCold;
+    return false;
   }
 
   private nested(open: "block" | "loop" | "if", isMir: boolean, inner: () => void) {
@@ -355,10 +509,18 @@ export class FunctionCompiler extends Emitter {
     this.code.op("end");
   }
 
-  private statement(s: Node) {
+  private statement(s: Node): boolean | void {
     const { code } = this;
     switch (s.k) {
-      case "Assign": return this.assign(s[0], (to) => this.rvalue(s[1], this.typeOf(s[0]), to), s[1]);
+      case "Assign": {
+        if (!this.lane && s[0] >= this.ownFrom && !this.reassigned.has(s[0])) {
+          const ty = this.typeOf(s[0]);
+          const value = this.withoutCode(s[1], ty);
+          // Where a table is open, a type can differ from its value's, and calls are checked by it.
+          if (value?.ty === ty) return void this.standsFor.set(s[0], value);
+        }
+        return this.assign(s[0], (to) => this.rvalue(s[1], this.typeOf(s[0]), to), s[1]);
+      }
       case "Store": {
         const { at } = this.placeAddress(s[0]);
         return this.put(this.value(s[1]), at);
@@ -371,6 +533,7 @@ export class FunctionCompiler extends Emitter {
         if (s[1].k === "Known") {
           const found = this.program.constantOf(this.env.get(s[1][0]), s[3]);
           if ("value" in found) {
+            if (s[0] >= this.ownFrom && !this.reassigned.has(s[0])) return void this.standsFor.set(s[0], this.constant(ty, found.value));
             code.constant("i64", found.value);
             return this.setHome(s[0]);
           }
@@ -395,7 +558,9 @@ export class FunctionCompiler extends Emitter {
       }
       case "WithWitness":
         return this.eachWitness({ push: () => this.word(s[0]), offset: 0 }, s[1], (witness) => this.open(witness, s[2], s[3], s[4]));
-      case "Cond":
+      case "Cond": {
+        const on = this.known(this.value(s[0]));
+        if (on !== null) return this.body(on ? s[1] : s[2]);
         this.operand(s[0]);
         return this.nested("if", false, () => {
           this.body(s[1]);
@@ -404,19 +569,28 @@ export class FunctionCompiler extends Emitter {
             this.body(s[2]);
           }
         });
+      }
       case "Switch": return this.switch(s[0], s[1], s[2]);
       case "Block": return this.nested("block", true, () => this.body(s[0]));
       case "Loop":
+        // What one turn leaves in a variable, the next may read. So each gets its own place before the
+        // loop, and not one that a function inlined in the loop has given up and will use again.
+        if (this.inlined) for (const local of mentioned(s[0])) this.home(local);
         // Reaching the end of a loop goes round again, and in wasm it doesn't.
-        return this.nested("loop", true, () => {
+        this.loops++;
+        this.nested("loop", true, () => {
           this.body(s[0]);
           code.br(0);
         });
+        this.loops--;
+        return;
       case "Exit": return code.br(this.depthOf(s[0]));
       case "Return": {
         const value = this.value(s[0]);
         if (this.inlined) {
-          const { target, labels } = this.inlined;
+          const { target, labels, gives } = this.inlined;
+          const known = this.known(value);
+          this.inlined.gives = gives === undefined || gives === known ? known : null;
           if ("address" in target) this.copy(target.address, value.address!, this.program.layout(value.ty).size);
           else {
             value.pushAll();
@@ -448,6 +622,8 @@ export class FunctionCompiler extends Emitter {
 
   /** Runs `inner` for the witness that a table holds, with a copy of it for each that there could be. */
   private eachWitness(table: Address, trait: string, inner: (witness: Concrete) => void) {
+    const { ownFrom } = this;
+    this.ownFrom = this.types.length;
     this.nested("block", false, () => {
       for (const witness of this.link.candidates(trait)) {
         this.pushAddress(table);
@@ -460,13 +636,14 @@ export class FunctionCompiler extends Emitter {
       }
       this.code.op("unreachable");
     });
+    this.ownFrom = ownFrom;
   }
   /**
    * A table says neither its trait's arguments nor, for a `dyn`, which trait it is about, so some of
    * the witnesses can never be there. Those show when types don't match, and their code is dropped.
    */
   private fits(compile: () => void): boolean {
-    const { env, termCount, opened } = this;
+    const { env, termCount, opened, ownFrom } = this;
     const code = this.code.mark(), labels = this.labels.length, types = this.types.length;
     this.opened = true;
     try {
@@ -477,7 +654,7 @@ export class FunctionCompiler extends Emitter {
       this.code.backTo(code);
       this.labels.length = labels;
       this.dropLocals(types);
-      Object.assign(this, { env, termCount });
+      Object.assign(this, { env, termCount, ownFrom });
       return false;
     } finally {
       this.opened = opened;
@@ -486,10 +663,11 @@ export class FunctionCompiler extends Emitter {
   private dropLocals(from: number) {
     this.types.length = from;
     for (const local of [...this.homes.keys()]) if (local >= from) this.homes.delete(local);
+    for (const local of [...this.standsFor.keys()]) if (local >= from) this.standsFor.delete(local);
   }
   /** Compiles a body that has a witness as one more generic argument, and more terms and variables. */
   private open(witness: Concrete, terms: Node[], variables: Ty[], body: Node[]) {
-    const { env, termCount } = this;
+    const { env, termCount, ownFrom } = this;
     const known = new Map<number, Concrete>();
     this.env = {
       get: (index) => {
@@ -503,7 +681,9 @@ export class FunctionCompiler extends Emitter {
     this.termCount = termCount + 1 + terms.length;
     const from = this.types.length;
     this.types.push(...variables);
+    this.ownFrom = from;
     this.body(body);
+    this.ownFrom = ownFrom;
     this.dropLocals(from);
     this.env = env;
     this.termCount = termCount;
@@ -535,10 +715,14 @@ export class FunctionCompiler extends Emitter {
     throw new Error("an exit leaves more blocks than there are");
   }
 
-  private switch(on: Node, arms: { keys: bigint[]; body: Node[] }[], otherwise: Node[]) {
+  private switch(of: Node, arms: { keys: bigint[]; body: Node[] }[], otherwise: Node[]): boolean | void {
     const { code } = this;
-    const value = this.value(on);
+    const value = this.value(of);
     const type = numberOf(value.ty);
+    const on = this.known(value);
+    if (on !== null && type.kind === "int") {
+      return this.body(arms.find((it) => it.keys.some((key) => BigInt.asUintN(type.width, key) === on))?.body ?? otherwise);
+    }
     const keys = arms.flatMap((it) => it.keys);
     const highest = keys.reduce((a, b) => (b > a ? b : a), 0n);
     if (type.val === "i32" && keys.length > 3 && highest < BigInt(4 * keys.length + 8)) {
@@ -568,7 +752,7 @@ export class FunctionCompiler extends Emitter {
       return;
     }
     const arm = (i: number) => {
-      if (i === arms.length) return this.body(otherwise);
+      if (i === arms.length) return void this.body(otherwise);
       arms[i].keys.forEach((key, n) => {
         value.flat!.leaves.forEach((leaf, part) => {
           let bits = BigInt.asUintN(64, key >> BigInt(64 * part));
@@ -600,7 +784,7 @@ export class FunctionCompiler extends Emitter {
     if (ref.k === "Method" && ref[0].k !== "Known" && ref[3].length) {
       return this.eachWitness(this.table(ref[0]), ref[1], (witness) => {
         const { id, args: own } = this.program.method(witness, ref[1], ref[2]);
-        this.callKnown(target, id, [...own, ...this.known(ref[3])], args);
+        this.callKnown(target, id, [...own, ...this.knownArgs(ref[3])], args);
       });
     }
     if (callee) return this.callKnown(target, callee.id, callee.args, args);
@@ -628,15 +812,15 @@ export class FunctionCompiler extends Emitter {
     const { code, program } = this;
     const fn = program.functions.get(id)?.get();
     const size = fn ? sizeOf(fn) : Infinity;
-    const outer = this.inlined;
-    if (!fn || size > MOST_STATEMENTS || this.lane || this.inlinedStatements + size > MOST_INLINED) return false;
+    const { inlined: outer, loops } = this;
+    if (!fn || this.isCold || size > (this.loops ? MOST_IN_LOOP : MOST_STATEMENTS) || this.lane || this.inlinedStatements + size > MOST_INLINED) return false;
     if ((outer?.depth ?? 0) >= MOST_NESTED) return false;
     for (let it = outer; it; it = it.outer) if (it.id === id) return false;
 
     // All that belongs to the caller is found first, since afterward `home` is about the new body.
-    const { fn: ownFn, env, types, termCount, scratch, storage, homes, assigned } = this;
-    const saved = { fn: ownFn, env, types, termCount, scratch, storage, homes, assigned, inlined: outer, inlinedStatements: this.inlinedStatements };
-    const place = this.home(target);
+    const { fn: ownFn, env, types, termCount, scratch, storage, homes, assigned, reassigned, standsFor, ownFrom } = this;
+    const saved = { fn: ownFn, env, types, termCount, scratch, storage, homes, assigned, reassigned, standsFor, ownFrom, inlined: outer, inlinedStatements: this.inlinedStatements };
+    const place = this.home(target), result = this.typeOf(target);
     const given = args.map((it) => this.value(it));
     const from = code.mark(), labels = this.labels.length;
     const inlined: Inlined = { id, outer, depth: (outer?.depth ?? 0) + 1, labels, target: place, locals: [], slots: [] };
@@ -647,13 +831,14 @@ export class FunctionCompiler extends Emitter {
     Object.assign(this, {
       fn, env: program.env(fn.generics.terms, generics), types: [...fn.parameters, ...fn.variables],
       termCount: fn.generics.parameterCount + fn.generics.terms.length,
-      scratch: new Map(), storage: new Map(), homes: new Map(), assigned: new Set(), inlined, inlinedStatements: this.inlinedStatements + size,
+      scratch: new Map(), storage: new Map(), homes: new Map(), assigned: new Set(), reassigned: new Set(), standsFor: new Map(), ownFrom: 0, inlined, inlinedStatements: this.inlinedStatements + size,
     });
     try {
       this.findAssigned(fn.body);
       given.forEach((value, i) => {
         const own = args[i].k === "Copy" ? homes.get(args[i][0]) : null;
         // The caller changes nothing meanwhile, so what the body only reads can stay where it is.
+        if (!this.assigned.has(i) && !(value.flat && value.address) && value.ty === this.typeOf(i)) return this.standsFor.set(i, value);
         if (!this.assigned.has(i) && own) return this.homes.set(i, own);
         if (value.flat) {
           value.pushAll();
@@ -661,7 +846,12 @@ export class FunctionCompiler extends Emitter {
         } else this.copy(this.homeAddress(i), value.address!, program.layout(value.ty).size);
       });
       this.nested("block", false, () => this.body(fn.body));
-      saved.inlinedStatements = this.inlinedStatements;
+      if (typeof inlined.gives === "bigint" && target >= ownFrom && !reassigned.has(target)) {
+        // The body may do more than that, unless it is only a `Return`.
+        if (fn.body[0].k === "Return") code.backTo(from);
+        else saved.inlinedStatements = this.inlinedStatements;
+        standsFor.set(target, this.constant(result, inlined.gives));
+      } else saved.inlinedStatements = this.inlinedStatements;
       return true;
     } catch (error) {
       // A call to it says what it lacks, and only stops the program if it is reached.
@@ -670,7 +860,7 @@ export class FunctionCompiler extends Emitter {
       this.labels.length = labels;
       return false;
     } finally {
-      Object.assign(this, saved);
+      Object.assign(this, saved, { loops, isCold: false });
       release();
     }
   }
@@ -1282,11 +1472,11 @@ export class FunctionCompiler extends Emitter {
     const extend = signed ? "i64.extend_i32_s" : "i64.extend_i32_u";
     if (width <= 32) {
       // An i64 holds the exact result.
-      for (const it of [a, b]) {
-        it.pushAll();
-        code.op(extend);
-        if (it === b) code.op(`i64.${name}` as Op);
-      }
+      a.pushAll();
+      code.op(extend);
+      b.pushAll();
+      code.op(extend);
+      code.op(`i64.${name}` as Op);
       if (carry) {
         carry.pushAll();
         code.op("i64.extend_i32_u");
@@ -1499,7 +1689,7 @@ export class FunctionCompiler extends Emitter {
         code.op("i64.xor"); code.op("i64.and"); code.constant("i64", 0n);
         return code.op("i64.lt_s");
       }
-      const result: Value = { ...a, push: (i) => code.get(i ? high : low), pushAll: () => {} };
+      const result: Value = { ...a, bits: undefined, push: (i) => code.get(i ? high : low), pushAll: () => {} };
       const [x, y] = name === "Add" ? [result, a] : [a, b];
       const less = { k: "Lt" }, same = { k: "Eq" };
       this.binaryWide(less, false, x, y);

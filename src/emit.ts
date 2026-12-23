@@ -15,6 +15,8 @@ export type Value = {
   push: (leaf: number) => void;
   pushAll: () => void;
   address: Address | null;
+  /** A leaf's bits, if they are known here. */
+  bits?: (leaf: number) => bigint | undefined;
 };
 
 export const further = (at: Address, by: number): Address => ({ push: at.push, offset: at.offset + by });
@@ -104,7 +106,8 @@ export class Emitter {
     if (!value.flat) return this.inMemory(ty, further(value.address!, offset));
     const leaves = value.flat.fields[variant][index] ?? [];
     const push = (i: number) => value.push(leaves[i]);
-    return { ty, flat: this.program.flat(ty), push, pushAll: () => leaves.forEach((_, i) => push(i)), address: null };
+    const { bits } = value;
+    return { ty, flat: this.program.flat(ty), push, pushAll: () => leaves.forEach((_, i) => push(i)), address: null, bits: bits && ((i) => bits(leaves[i])) };
   }
   /** Puts a value in memory. */
   put(value: Value, to: Address) {

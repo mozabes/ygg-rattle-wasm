@@ -262,7 +262,7 @@ pub mod fused {
 
     /// Boldo and Melquiond's method: the product and the sums are kept as pairs that are exact, and the
     /// small parts are added to an odd last bit, so that the last addition is the only one that rounds.
-    /// It is one long function because a pair that a call returns goes through memory.
+    /// It is one long function because calls of small helpers here cost more than the sums.
     fn quick(x: f64, y: f64, z: f64, product: f64) -> f64 {
         // The high and the low half of each factor's bits, and from them what the product lost.
         let t = 134217729.0 * x;
