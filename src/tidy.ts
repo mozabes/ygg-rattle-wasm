@@ -6,7 +6,7 @@ import type { FunctionType, ValType } from "./wasm.ts";
 
 const BLOCK = 0x02, LOOP = 0x03, IF = 0x04, ELSE = 0x05, END = 0x0b, BR = 0x0c, BR_IF = 0x0d, BR_TABLE = 0x0e, RETURN = 0x0f, UNREACHABLE = 0x00;
 const CALL = 0x10, CALL_INDIRECT = 0x11, DROP = 0x1a, SELECT = 0x1b, GET = 0x20, SET = 0x21, TEE = 0x22, GLOBAL_GET = 0x23, GLOBAL_SET = 0x24;
-const I32_CONST = 0x41, I64_CONST = 0x42, F32_CONST = 0x43, F64_CONST = 0x44, WRAP = 0xa7, EXTEND_U = 0xad, EXTEND_S = 0xac, PREFIX = 0xfc;
+const I32_CONST = 0x41, I64_CONST = 0x42, F32_CONST = 0x43, F64_CONST = 0x44, WRAP = 0xa7, EXTEND_U = 0xad, EXTEND_S = 0xac, PREFIX = 0xfc, ATOMIC = 0xfe;
 
 /** What an instruction can't be moved across, or left out for. */
 const READS = 1, WRITES = 2, STAYS = 4;
@@ -85,9 +85,18 @@ function decode(code: number[], signatures: Signatures): Instruction[] {
       const what = number();
       if (what < 8) add(0, 1, 1);
       else {
+        // `memory.init` names a segment, and `memory.copy` a second memory.
+        if (what === 8) number();
         at += what === 10 ? 2 : 1;
         add(0, 3, 0, READS | WRITES | STAYS);
       }
+    } else if (op === ATOMIC) {
+      const what = number();
+      number();
+      if (what !== 3) number();
+      // Nothing moves across one, since another thread may be waiting for what comes before it.
+      const [pops, pushes] = what === 3 ? [0, 0] : what < 0x10 ? [2, 1] : what < 0x17 ? [1, 1] : what < 0x1e ? [2, 0] : what < 0x48 ? [2, 1] : [3, 1];
+      add(0, pops, pushes, READS | WRITES | STAYS);
     } else {
       // Division can stop the program.
       const divides = (op >= 0x6d && op <= 0x70) || (op >= 0x7f && op <= 0x82);

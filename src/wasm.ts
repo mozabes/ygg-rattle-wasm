@@ -59,6 +59,10 @@ export type Op = keyof typeof OPS;
 
 const TRUNC_SAT = ["i32_f32_s", "i32_f32_u", "i32_f64_s", "i32_f64_u", "i64_f32_s", "i64_f32_u", "i64_f64_s", "i64_f64_u"];
 
+/** The first of each group of atomic operations. A group has one for each size. */
+const ATOMICS = { load: 0x10, store: 0x17, add: 0x1e, sub: 0x25, and: 0x2c, or: 0x33, xor: 0x3a, exchange: 0x41, compareExchange: 0x48 };
+export type AtomicOp = keyof typeof ATOMICS;
+
 /** The load or store of each size, and the largest alignment that it can expect. */
 const LOADS = {
   i32: { 1: [0x2d, 0], 2: [0x2f, 1], 4: [0x28, 2] }, i64: { 8: [0x29, 3] }, f32: { 4: [0x2a, 2] }, f64: { 8: [0x2b, 3] },
@@ -67,6 +71,9 @@ const SIGNED_LOADS: Record<number, [op: number, align: number]> = { 1: [0x2c, 0]
 const STORES = {
   i32: { 1: [0x3a, 0], 2: [0x3b, 1], 4: [0x36, 2] }, i64: { 8: [0x37, 3] }, f32: { 4: [0x38, 2] }, f64: { 8: [0x39, 3] },
 } as Record<ValType, Record<number, [op: number, align: number]>>;
+
+/** Global 0 is the top of the stack in memory. Where there are threads, each has its own of these too. */
+export const STACK_TOP = 0, THREAD_LOCALS = 1, STACK_LIMIT = 2;
 
 export type FunctionType = { parameters: ValType[]; results: ValType[] };
 
@@ -139,6 +146,22 @@ export class Code {
   memoryFill() {
     this.bytes.push(0xfc, 11, 0);
   }
+  /** Copies a passive data segment into memory. Takes the target, where in the segment to start and the size. */
+  memoryInit(segment: number) {
+    this.bytes.push(0xfc, 8, ...unsigned(segment), 0);
+  }
+  /** One of the threads proposal's operations on a number of this many bytes. Smaller ones than an i32 come without a sign. */
+  atomic(what: AtomicOp, type: "i32" | "i64", size: number, offset = 0) {
+    const width = type === "i64" ? { 8: 1, 1: 4, 2: 5, 4: 6 }[size]! : { 4: 0, 1: 2, 2: 3 }[size]!;
+    this.bytes.push(0xfe, ATOMICS[what] + width, Math.log2(size), ...unsigned(offset));
+  }
+  /** Takes an address and how many to wake, and gives how many there were. */
+  notify() {
+    this.bytes.push(0xfe, 0, 2, 0);
+  }
+  fence() {
+    this.bytes.push(0xfe, 3, 0);
+  }
   truncSat(to: "i32" | "i64", from: "f32" | "f64", isSigned: boolean) {
     this.bytes.push(0xfc, TRUNC_SAT.indexOf(`${to}_${from}_${isSigned ? "s" : "u"}`));
   }
@@ -192,6 +215,10 @@ export type Module = {
   data: { at: number; bytes: Uint8Array }[];
   /** Where the data ends. */
   dataEnd: number;
+  /** For a program with threads: its memory comes from outside, and `initialize` puts the data there once. */
+  shared: { maxPages: number } | null;
+  /** What the host has to know, which goes in a section named `rattle`. */
+  notes: object | null;
 };
 
 /** Bytes that grow, since a module is too long to spread into calls. */
@@ -249,15 +276,27 @@ export function writeModule(module: Module): Uint8Array {
     to.add([0x60]);
     for (const list of [t.parameters, t.results]) to.each(list, (it) => to.add([VAL[it]]));
   }));
-  if (imports.length) out.section(2, (to) => to.each(imports, (it, i) => to.text(it.module).text(it.name).add([0]).add(unsigned(importTypes[i]))));
+  const pages = unsigned(Math.ceil(module.dataEnd / PAGE)), { shared } = module;
+  if (imports.length || shared) {
+    out.section(2, (to) => {
+      to.add(unsigned(imports.length + (shared ? 1 : 0)));
+      imports.forEach((it, i) => to.text(it.module).text(it.name).add([0]).add(unsigned(importTypes[i])));
+      if (shared) to.text("rattle").text("memory").add([2, 3]).add(pages).add(unsigned(shared.maxPages));
+    });
+  }
   out.section(3, (to) => to.each(functionTypes, (it) => to.add(unsigned(it))));
   const tableSize = unsigned(module.table.length + 1);
   out.section(4, (to) => to.add([1, 0x70, 0]).add(tableSize));
-  out.section(5, (to) => to.add([1, 0]).add(unsigned(Math.ceil(module.dataEnd / PAGE))));
-  out.section(6, (to) => to.add([1, VAL.i32, 1, 0x41]).add(signed(BigInt(module.stackTop))).add([0x0b]));
+  if (!shared) out.section(5, (to) => to.add([1, 0]).add(pages));
+  const globals = shared ? ["stackTop", "threadLocals", "stackLimit"] : [];
+  out.section(6, (to) => {
+    to.add([globals.length || 1]);
+    for (const start of [module.stackTop, ...globals.slice(1).map(() => 0)]) to.add([VAL.i32, 1, 0x41]).add(signed(BigInt(start))).add([0x0b]);
+  });
   out.section(7, (to) => {
-    to.add(unsigned(module.exports.length + 2));
+    to.add(unsigned(module.exports.length + 2 + globals.length));
     to.text("memory").add([2, 0]).text("table").add([1, 0]);
+    globals.forEach((name, i) => to.text(name).add([3, i]));
     for (const [name, index] of module.exports) to.text(name).add([0]).add(unsigned(index));
   });
   if (module.table.length) {
@@ -266,6 +305,7 @@ export function writeModule(module: Module): Uint8Array {
       to.each(module.table, (it) => to.add(unsigned(it)));
     });
   }
+  if (shared) out.section(12, (to) => to.add(unsigned(module.data.length)));
   out.section(10, (to) => to.each(functions, (f) => {
     const body = new Bytes();
     const runs: [count: number, type: ValType][] = [];
@@ -277,10 +317,12 @@ export function writeModule(module: Module): Uint8Array {
     body.each(runs, ([count, type]) => body.add(unsigned(count)).add([VAL[type]]));
     to.sized(body.add(f.code));
   }));
-  if (module.data.length) {
+  if (shared) out.section(11, (to) => to.each(module.data, (it) => to.add([1]).add(unsigned(it.bytes.length)).add(it.bytes)));
+  else if (module.data.length) {
     out.section(11, (to) => to.each(module.data, (it) =>
       to.add([0, 0x41]).add(signed(BigInt(it.at))).add([0x0b]).add(unsigned(it.bytes.length)).add(it.bytes)));
   }
+  if (module.notes) out.section(0, (to) => to.text("rattle").add(new TextEncoder().encode(JSON.stringify(module.notes))));
   out.section(0, (to) => {
     const names = new Bytes();
     names.each([...imports, ...functions], (it, i) => names.add(unsigned(i)).text(it.name));

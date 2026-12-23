@@ -13,12 +13,15 @@ const WEB = join(import.meta.dirname, "../web/src/lib.rt");
 const LIBRARIES = ["core", "os", "access", "heap", "global", "alloc", "std"];
 const LIBRARY_OPTION = ["--library-crates", LIBRARIES.join(",")];
 
+/** What the Rattle compiler says is wrong with a program, or with how it is set up here. */
+export class RattleError extends Error {}
+
 function rattle(...args: string[]) {
-  if (!existsSync(RATTLE)) throw new Error(`there is no Rattle compiler at ${RATTLE}; set RATTLE_HOME`);
+  if (!existsSync(RATTLE)) throw new RattleError(`there is no Rattle compiler at ${RATTLE}. Build it, and set RATTLE_HOME to its \`rattle\` folder if it is somewhere else.`);
   try {
     execFileSync(RATTLE, args, { stdio: ["ignore", "ignore", "pipe"] });
   } catch (error: any) {
-    throw new Error(error.stderr?.toString().trim() || error.message);
+    throw new RattleError(error.stderr?.toString().trim() || error.message);
   }
 }
 
@@ -36,6 +39,7 @@ const imports = (dependencies: string[]) =>
 
 /** When a library last changed. Rattle's own only change with the compiler. */
 function changed(library: string): number {
+  if (!existsSync(RATTLE)) return Infinity;
   const own = library === "ygg_web" ? readdirSync(dirname(WEB)).map((it) => statSync(join(dirname(WEB), it)).mtimeMs) : [];
   return Math.max(statSync(RATTLE).mtimeMs, ...own);
 }

@@ -11,12 +11,27 @@ export type Options = {
   /** Exports every function of the last crate that isn't generic, by its path in the crate. */
   exportAll?: boolean;
   stackSize?: number;
+  /**
+   * Whether the program gets shared memory, so that it can start threads and wait for sockets. If this
+   * is left out, one that could do either gets it, and any other is a plain module.
+   */
+  threads?: boolean;
+  /** The most memory that a program with threads can take, in bytes. It has to be known from the start. */
+  maxMemory?: number;
 };
 export type Compiled = {
   bytes: Uint8Array;
   /** Functions that need something this compiler lacks. Calling one traps. */
   missing: { name: string; needs: string }[];
   functionCount: number;
+  /** Whether it has shared memory, and so needs a host with threads. */
+  threads: boolean;
+};
+/** What the section named `rattle` tells a host. */
+export type Notes = {
+  /** Where the program's arguments and environment are looked for, if it does. */
+  inputs?: number;
+  threads?: { pages: number; maxPages: number; stackTop: number; stackSize: number; localsSize: number; localsAlign: number };
 };
 
 type Import = FunctionType & { module: string; name: string };
@@ -32,7 +47,13 @@ export const TABLE = { size: 0, align: 8, part: (i: number) => 16 + 24 * i, cons
 const INPUTS = (2001).toString(16).padStart(16, "0");
 const RUNTIME = "ygg_runtime::";
 const TYPE_OVERFLOW = 3;
+const PAGE = 65536;
+/** System calls that wait for something outside. Only a host with threads can let a program wait. */
+const NEEDS_THREADS = /^(socket|accept|connect|poll|ppoll|recv)/;
 const GUARD = 1024; // Nothing is at the lowest addresses, so a null pointer finds zeros.
+
+/** The module has to be made again, with shared memory. */
+class NeedsThreads extends Error {}
 
 export class Linker {
   program: Program;
@@ -52,6 +73,13 @@ export class Linker {
   private headers = new Map<string, Header>();
   private runtimeIds = new Map<string, Id>();
   stackTop: number;
+  /** Whether the memory is shared, and thread locals are in a block for each thread. */
+  readonly shared: boolean;
+  private mayStartOver: boolean;
+  private locals = new Map<Id, number>();
+  private localsSize = 0;
+  private localsAlign = 16;
+  private inputsAt: number | undefined;
 
   /** Tables that an earlier try found, by trait. */
   private expected: Map<Id, Set<Concrete>>;
@@ -62,6 +90,9 @@ export class Linker {
   constructor(crates: MirFile[], options: Options, program: Program, expected: Map<Id, Set<Concrete>>) {
     this.program = program;
     this.expected = expected;
+    this.shared = options.threads ?? false;
+    this.mayStartOver = options.threads === undefined;
+    if (this.shared) this.stackOverflow = this.import("rattle", "abort", { parameters: ["i32"], results: [] });
     this.stackTop = GUARD + (options.stackSize ?? 1 << 20);
     this.dataEnd = this.stackTop;
     for (const crate of crates) {
@@ -69,6 +100,18 @@ export class Linker {
       // `foreign` lists what a crate imports, and the last one may only export.
       if (crate.foreign.length || crate === crates[crates.length - 1]) this.readHeaders(crate);
     }
+  }
+
+  /** Stops the program. Only a module with threads checks its stack, since there one could grow into another. */
+  stackOverflow: (() => number) | null = null;
+
+  /** Says that the program has something that only shared memory allows. */
+  needThreads() {
+    if (this.mayStartOver) throw new NeedsThreads();
+  }
+  systemCall(name: string, type: FunctionType): () => number {
+    if (NEEDS_THREADS.test(name)) this.needThreads();
+    return this.import("rattle", name, type);
   }
 
   /** A crate describes each foreign function in a static: a hash, its path, what it is and its symbol. */
@@ -115,6 +158,7 @@ export class Linker {
         return { ...new FunctionCompiler(this, fn, args).compile(), ...type, name: item.name };
       } catch (error) {
         // What is only reached with a table that doesn't fit never runs.
+        if (error instanceof NeedsThreads) throw error;
         if (!(error instanceof Unsupported || error instanceof OtherTable)) throw new Error(`in ${item.name}: ${(error as Error).stack}`);
         this.missing.push({ name: item.name, needs: error.message });
         const abort = this.import("rattle", "abort", { parameters: ["i32"], results: [] });
@@ -288,8 +332,22 @@ export class Linker {
   /** The arguments and environment, which are empty: where each part of them starts and ends. */
   private inputs(): number {
     const at = this.allocate(64, 8);
+    this.inputsAt = at;
     const list = at + 48;
     this.fill(at, 64, (to) => [list, list, list, list, list + 8, list + 16].forEach((it, i) => to.setBigUint64(8 * i, BigInt(it), true)));
+    return at;
+  }
+
+  /** Where a thread local is in each thread's block, which starts out as zeros. */
+  threadLocal(id: Id): number {
+    let at = this.locals.get(id);
+    if (at !== undefined) return at;
+    const item = this.program.declarations.get(id)?.get().item ?? unsupported(`a thread local that isn't in the MIR (${id})`);
+    const { size, align } = this.program.layout(this.program.concrete(item[0].ty, this.program.env(item[0].terms, [])));
+    at = Math.ceil(this.localsSize / align) * align;
+    this.localsSize = at + Math.max(size, 1);
+    this.localsAlign = Math.max(this.localsAlign, align);
+    this.locals.set(id, at);
     return at;
   }
 
@@ -415,24 +473,52 @@ export class Linker {
       if (functions.length < this.made.length) functions.push(this.made[functions.length].build());
       else this.jobs.pop()!();
     }
+    if (this.shared) {
+      exports.push(["initialize", () => this.imports.length + functions.length - 1]);
+      functions.push(this.initialize());
+    }
     const at = (made: Made) => this.imports.length + made.index;
+    const pages = Math.ceil(this.dataEnd / PAGE);
+    const shared = this.shared ? { maxPages: Math.min(65536, Math.max(pages, Math.ceil((options.maxMemory ?? 1 << 30) / PAGE))) } : null;
+    const notes: Notes = {};
+    if (this.inputsAt !== undefined) notes.inputs = this.inputsAt;
+    if (shared) notes.threads = { pages, maxPages: shared.maxPages, stackTop: this.stackTop, stackSize: this.stackTop - GUARD, localsSize: this.localsSize, localsAlign: this.localsAlign };
     const bytes = writeModule({
       types: this.types, imports: this.imports,
       functions: functions.map((it) => ({ ...it, code: it.code() })),
       table: this.table.map(at), exports: exports.map(([name, index]) => [name, index()]),
       stackTop: this.stackTop, data: this.data, dataEnd: this.dataEnd,
+      shared, notes: Object.keys(notes).length ? notes : null,
     });
-    return { bytes, missing: this.missing, functionCount: functions.length };
+    return { bytes, missing: this.missing, functionCount: functions.length, threads: this.shared };
+  }
+
+  /** Every thread has the module for itself, so the data can't go to memory by itself as each one starts. */
+  private initialize(): Built {
+    const code = new Code();
+    this.data.forEach(({ at, bytes }, segment) => {
+      for (const it of [at, 0, bytes.length]) code.constant("i32", BigInt(it));
+      code.memoryInit(segment);
+    });
+    code.op("end");
+    return { parameters: [], results: [], name: "initialize", locals: [], code: () => code.finish() };
   }
 }
 
 /** Compiles what the last crate exports, and all that it uses in the others. */
 export function compile(crates: MirFile[], options: Options = {}): Compiled {
   const program = new Program(crates);
-  let expected = new Map<Id, Set<Concrete>>();
+  let expected = new Map<Id, Set<Concrete>>(), { threads } = options;
   for (let tries = 0; tries < 20; tries++) {
-    const linker = new Linker(crates, options, program, expected);
-    const compiled = linker.finish(crates[crates.length - 1], options);
+    const linker = new Linker(crates, { ...options, threads }, program, expected);
+    let compiled: Compiled;
+    try {
+      compiled = linker.finish(crates[crates.length - 1], options);
+    } catch (error) {
+      if (!(error instanceof NeedsThreads)) throw error;
+      threads = true;
+      continue;
+    }
     const more = linker.unexpected();
     if (!more) return compiled;
     expected = more;

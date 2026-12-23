@@ -1,15 +1,46 @@
 {
   "name": "ygg-rattle-wasm",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "private": true,
+  "description": "Compiles Rattle to WebAssembly, with threads, files, sockets and WebGPU, for browsers and Node",
   "license": "MIT",
   "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mozabes/ygg-rattle-wasm.git"
+  },
+  "homepage": "https://github.com/mozabes/ygg-rattle-wasm#readme",
+  "keywords": [
+    "rattle",
+    "webassembly",
+    "wasm",
+    "compiler",
+    "webgpu"
+  ],
+  "engines": {
+    "node": ">=22.6"
+  },
+  "exports": {
+    "./node": "./host/node.js",
+    "./page": "./host/page.js",
+    "./gpu": "./web/gpu.js"
+  },
   "scripts": {
-    "mir": "node --experimental-strip-types --no-warnings src/cli.ts print",
     "build": "node --experimental-strip-types --no-warnings src/cli.ts build",
     "start": "node --experimental-strip-types --no-warnings src/cli.ts run",
-    "programs": "node --experimental-strip-types --no-warnings test/rattle-programs.ts",
+    "mir": "node --experimental-strip-types --no-warnings src/cli.ts mir",
     "prove": "node --experimental-strip-types --no-warnings src/prove.ts",
-    "test": "node --experimental-strip-types --no-warnings --test test/*.test.ts"
+    "examples": "node examples/serve.js",
+    "build:examples": "for it in threads files echo in-page triangle; do npm run -s build -- examples/$it.rt || exit 1; done",
+    "typecheck": "tsc -p .",
+    "test": "node --experimental-strip-types --no-warnings --test test/*.test.ts",
+    "test:host": "node --experimental-strip-types --no-warnings --test test/host.test.ts test/page.test.ts",
+    "programs": "node --experimental-strip-types --no-warnings test/rattle-programs.ts",
+    "fixtures": "node --experimental-strip-types --no-warnings test/make-fixtures.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "puppeteer-core": "^26.3.0",
+    "typescript": "^5.9.3"
   }
 }

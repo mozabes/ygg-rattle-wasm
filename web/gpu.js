@@ -60,7 +60,7 @@ export function gpuImports(gpu, memory) {
   // Wasm's memory is a new buffer each time it grows, so this is looked up at each use.
   const bytes = (at, size) => new Uint8Array(memory().buffer, at, size);
   const words = (at, count) => new Uint32Array(memory().buffer.slice(at, at + 4 * count));
-  const text = (at, size) => new TextDecoder().decode(bytes(at, size));
+  const text = (at, size) => new TextDecoder().decode(bytes(at, size).slice());
 
   const objects = [null], free = [];
   const keep = (object) => {

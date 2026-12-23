@@ -11,13 +11,12 @@ import { TABLE, type Linker } from "./link.ts";
 import type { Fn, Node, Place, Ty } from "./mir.ts";
 import { ASSIGNS, splitVariables } from "./split.ts";
 import { OtherTable, Unsupported, unsupported, type Concrete, type Env } from "./types.ts";
-import type { FunctionType, Op, ValType } from "./wasm.ts";
+import { STACK_LIMIT, STACK_TOP, THREAD_LOCALS, type AtomicOp, type FunctionType, type Op, type ValType } from "./wasm.ts";
 
 type Number_ =
   | { kind: "int"; width: number; signed: boolean; val: "i32" | "i64" }
   | { kind: "float"; val: "f32" | "f64" };
 
-const SP = 0; // The global that holds the top of the stack in memory.
 
 function numberOf(ty: Concrete): Number_ {
   const int = (width: number, signed: boolean): Number_ => ({ kind: "int", width, signed, val: width > 32 ? "i64" : "i32" });
@@ -284,14 +283,27 @@ export class FunctionCompiler extends Emitter {
   private prologue(): number[] {
     if (this.frame < 0) return [];
     const at = new Emitter(this.link);
-    at.code.global("get", SP);
+    const { stackOverflow } = this.link;
+    if (stackOverflow) {
+      at.code.global("get", STACK_TOP);
+      at.code.global("get", STACK_LIMIT);
+      at.code.op("i32.sub");
+      at.i32(this.frameSize + this.frameAlign);
+      at.code.op("i32.lt_u");
+      at.if(() => {
+        at.i32(1);
+        at.code.call(stackOverflow);
+        at.code.op("unreachable");
+      });
+    }
+    at.code.global("get", STACK_TOP);
     at.code.tee(this.oldTop);
     at.i32(this.frameSize);
     at.code.op("i32.sub");
     at.i32(-this.frameAlign);
     at.code.op("i32.and");
     at.code.tee(this.frame);
-    at.code.global("set", SP);
+    at.code.global("set", STACK_TOP);
     return at.code.finish();
   }
 
@@ -779,7 +791,7 @@ export class FunctionCompiler extends Emitter {
           if (this.frame < 0) return [];
           const at = new Emitter(this.link);
           at.code.get(this.oldTop);
-          at.code.global("set", SP);
+          at.code.global("set", STACK_TOP);
           return at.code.finish();
         });
         return code.op("return");
@@ -1199,7 +1211,13 @@ export class FunctionCompiler extends Emitter {
       }
       case "CFunctionPointer": return word(this.link.functionPointer(v[0], []));
       case "TablePointer": return word(this.link.witnessTable(this.env.get(v[0])));
-      case "StaticPointer": case "ThreadLocalPointer": return word(this.link.static(v[0]));
+      case "ThreadLocalPointer":
+        if (!this.link.shared) return word(this.link.static(v[0]));
+        code.global("get", THREAD_LOCALS);
+        this.i32(this.link.threadLocal(v[0]));
+        code.op("i32.add");
+        return code.op("i64.extend_i32_u");
+      case "StaticPointer": return word(this.link.static(v[0]));
       case "Intrinsic": return this.intrinsic(v[0], v[1], ty, to);
     }
     unsupported(`the expression ${v.k}`);
@@ -1388,35 +1406,35 @@ export class FunctionCompiler extends Emitter {
       return name ? code.op(`${val}.${name}` as Op) : unsupported(`${op.k} on a float`);
     }
     if (type.width === 128) return this.unaryWide(op, type.signed, a);
-    const { width } = type;
+    const { width, val: int } = type;
     switch (op.k) {
       case "Neg":
-        code.constant(val, 0n);
+        code.constant(int, 0n);
         a.pushAll();
-        return code.op(`${val}.sub`);
+        return code.op(`${int}.sub`);
       case "Not":
         a.pushAll();
-        code.constant(val, width === 1 ? 1n : -1n);
-        code.op(`${val}.xor`);
+        code.constant(int, width === 1 ? 1n : -1n);
+        code.op(`${int}.xor`);
         return this.wrap(type);
       case "Abs":
-        code.constant(val, 0n);
+        code.constant(int, 0n);
         a.pushAll();
-        code.op(`${val}.sub`);
+        code.op(`${int}.sub`);
         a.pushAll();
         a.pushAll();
-        code.constant(val, 0n);
-        code.op(`${val}.lt_s` as Op);
+        code.constant(int, 0n);
+        code.op(`${int}.lt_s` as Op);
         code.op("select");
         this.wrap(type);
         if (op[0] === "Saturating") {
           // Only the least number's is still below zero, and flipping that gives the most.
-          const it = this.keep(val);
+          const it = this.keep(int);
           code.get(it);
           code.get(it);
-          code.constant(val, BigInt((val === "i32" ? 32 : 64) - 1));
-          code.op(`${val}.shr_s`);
-          code.op(`${val}.xor`);
+          code.constant(int, BigInt((int === "i32" ? 32 : 64) - 1));
+          code.op(`${int}.shr_s`);
+          code.op(`${int}.xor`);
         }
         return;
       case "LeadingZeros": case "TrailingZeros": case "CountOnes": {
@@ -1425,17 +1443,17 @@ export class FunctionCompiler extends Emitter {
         if (op.k === "TrailingZeros") {
           // A bit above the type's own stops the count at its width.
           if (width < 32) {
-            code.constant(val, mask + 1n);
+            code.constant(int, mask + 1n);
             code.op("i32.or");
           }
-          return code.op(`${val}.ctz`);
+          return code.op(`${int}.ctz`);
         }
         if (width < 32 && type.signed) {
-          code.constant(val, mask);
+          code.constant(int, mask);
           code.op("i32.and");
         }
-        if (op.k === "CountOnes") return code.op(`${val}.popcnt`);
-        code.op(`${val}.clz`);
+        if (op.k === "CountOnes") return code.op(`${int}.popcnt`);
+        code.op(`${int}.clz`);
         if (width < 32) {
           this.i32(32 - width);
           code.op("i32.sub");
@@ -1446,7 +1464,7 @@ export class FunctionCompiler extends Emitter {
         a.pushAll();
         const bits = op.k === "SwapBytes" ? 8 : 1;
         if (width === 8 && bits === 8) return;
-        this.reverse(val, width, bits);
+        this.reverse(int, width, bits);
         return this.wrap(type);
       }
     }
@@ -1570,7 +1588,7 @@ export class FunctionCompiler extends Emitter {
       return names[op.k] ? both(names[op.k]) : unsupported(`${op.k} on floats`);
     }
 
-    const { width, signed } = type;
+    const { width, signed, val: int } = type;
     if (mode === "Saturating") return this.saturating(op.k, type, a, b);
     switch (op.k) {
       case "Add": case "Sub": case "Mul":
@@ -1582,14 +1600,14 @@ export class FunctionCompiler extends Emitter {
           // wasm traps on MIN / -1, where a wrapping division gives MIN. -a is right for any a.
           const isDiv = op.k === "Div";
           b.pushAll();
-          code.constant(val, -1n);
-          code.op(`${val}.eq`);
-          const result = this.temp(val);
+          code.constant(int, -1n);
+          code.op(`${int}.eq`);
+          const result = this.temp(int);
           this.if(() => {
-            code.constant(val, 0n);
+            code.constant(int, 0n);
             if (isDiv) {
               a.pushAll();
-              code.op(`${val}.sub`);
+              code.op(`${int}.sub`);
               this.wrap(type);
             }
             code.set(result);
@@ -1605,25 +1623,25 @@ export class FunctionCompiler extends Emitter {
       case "BitXor": return both("xor");
       case "BitNand":
         both("and");
-        code.constant(val, width === 1 ? 1n : -1n);
-        code.op(`${val}.xor`);
+        code.constant(int, width === 1 ? 1n : -1n);
+        code.op(`${int}.xor`);
         return this.wrap(type);
       case "Shl": case "Shr":
         a.pushAll();
-        this.amount(b, val);
+        this.amount(b, int);
         // wasm takes the amount modulo 32 or 64 itself.
         if (width < 32) {
           this.i32(width - 1);
           code.op("i32.and");
         }
-        code.op(`${val}.${op.k === "Shl" ? "shl" : "shr" + sign}` as Op);
+        code.op(`${int}.${op.k === "Shl" ? "shl" : "shr" + sign}` as Op);
         return op.k === "Shl" ? this.wrap(type) : undefined;
       case "RotateLeft": case "RotateRight": {
         const isLeft = op.k === "RotateLeft";
         if (width >= 32) {
           a.pushAll();
-          this.amount(b, val);
-          return code.op(`${val}.${isLeft ? "rotl" : "rotr"}`);
+          this.amount(b, int);
+          return code.op(`${int}.${isLeft ? "rotl" : "rotr"}`);
         }
         // Repeats the number in an i32's upper bits, and then shifts.
         const amount = this.temp("i32"), twice = this.temp("i32");
@@ -1987,7 +2005,15 @@ export class FunctionCompiler extends Emitter {
         this.put(a, slot);
         return this.give(this.inMemory(into, slot), to);
       }
-      case "Prefetch": case "SpinLoop": case "Fence": case "Wake": return;
+      case "Prefetch": case "SpinLoop": return;
+      case "Fence": return this.link.shared ? code.fence() : undefined;
+      case "Wake":
+        if (!this.link.shared) return;
+        this.word(operands[0]);
+        if (b) b.pushAll();
+        else this.i32(-1);
+        code.notify();
+        return code.op("drop");
       case "Offset":
         a.pushAll(); b.pushAll();
         return code.op("i64.add");
@@ -1997,6 +2023,10 @@ export class FunctionCompiler extends Emitter {
       case "Addr": case "ExposeProvenance": case "WithExposedProvenance": return a.pushAll();
       case "WithAddr": return b.pushAll();
       case "MapPages": {
+        if (this.link.shared) {
+          a.pushAll();
+          return code.call(this.link.import("rattle", "map_pages", { parameters: ["i64"], results: ["i64"] }));
+        }
         // Pages come zeroed, and are never given back.
         const size = this.temp("i64");
         // More than wasm can address is cut to what still fails.
@@ -2025,11 +2055,24 @@ export class FunctionCompiler extends Emitter {
         code.op("select");
         return code.op("i64.extend_i32_u");
       }
-      case "UnmapPages": return;
+      case "UnmapPages":
+        if (!this.link.shared) return;
+        a.pushAll();
+        b.pushAll();
+        code.call(this.link.import("rattle", "unmap_pages", { parameters: ["i64", "i64"], results: ["i64"] }));
+        return code.op("drop");
       // A remap may always be refused, and so may a new thread.
       case "RemapPages": return code.constant("i64", 0n);
-      case "Spawn": return code.call(this.link.import("rattle", "spawn", { parameters: [], results: ["i32"] }));
-      // There is one thread, so an atomic access is a plain one.
+      case "Spawn":
+        this.link.needThreads();
+        if (!this.link.shared) return code.call(this.link.import("rattle", "spawn", { parameters: [], results: ["i32"] }));
+        values.forEach((it) => it.pushAll());
+        return code.call(this.link.import("rattle", "start_thread", { parameters: ["i64", "i64", "i64"], results: ["i32"] }));
+      case "AtomicLoad": case "AtomicStore": case "Swap": case "CompareExchange": case "Fetch":
+        if (this.link.shared) return this.atomic(op, operands, values, ty);
+    }
+    switch (op.k) {
+      // With one thread, an atomic access is a plain one.
       case "AtomicLoad": return this.load(ty, access(ty));
       case "AtomicStore": return this.put(b, access(b.ty));
       case "Swap": {
@@ -2062,6 +2105,13 @@ export class FunctionCompiler extends Emitter {
         return code.get(old);
       }
       case "Wait":
+        if (this.link.shared) {
+          a.pushAll();
+          b.pushAll();
+          if (c) c.pushAll();
+          else code.constant("i64", -1n);
+          return code.call(this.link.import("rattle", "wait_for_change", { parameters: ["i64", "i32", "i64"], results: [] }));
+        }
         // With no other thread to change the value, a wait without a limit would never end. The time
         // that a limited one takes is a `sleep`.
         if (operands.length > 2) {
@@ -2090,7 +2140,7 @@ export class FunctionCompiler extends Emitter {
         }
         const count = values.reduce((n, it) => n + it.flat!.leaves.length, 0);
         const type: FunctionType = { parameters: Array(count).fill("i64"), results: ["i64"] };
-        return code.call(this.link.import("rattle", `${op[0]}`, type));
+        return code.call(this.link.systemCall(op[0], type));
       }
       case "FunnelShl": case "FunnelShr": {
         const type = numberOf(a.ty);
@@ -2106,6 +2156,81 @@ export class FunctionCompiler extends Emitter {
       }
     }
     unsupported(`the intrinsic ${op.k}`);
+  }
+
+  /** An access that other threads see whole, and in the same order. Leaves what was there, but for a store. */
+  private atomic(op: Node, operands: Node[], values: Value[], result: Concrete) {
+    const { code, program } = this;
+    const ty = op.k === "AtomicStore" ? values[1].ty : result;
+    const { size } = program.layout(ty), { leaves } = program.flat(ty)!;
+    const val = leaves[0];
+    if (ty.k !== "scalar" || leaves.length !== 1 || (val !== "i32" && val !== "i64")) return unsupported("an atomic of this type");
+    // A small number with a sign is kept extended, and an atomic operation takes and gives it without.
+    const isSigned = ty.scalar === "I8" || ty.scalar === "I16";
+    const withSign = () => {
+      if (isSigned) code.op(size === 1 ? "i32.extend8_s" : "i32.extend16_s");
+    };
+    const bare = (push: () => void) => {
+      push();
+      if (!isSigned) return;
+      this.i32(size === 1 ? 0xff : 0xffff);
+      code.op("i32.and");
+    };
+    this.word(operands[0]);
+    if (op.k === "AtomicLoad") {
+      code.atomic("load", val, size);
+      return withSign();
+    }
+    const [, b, c] = values;
+    if (op.k === "AtomicStore") {
+      b.pushAll();
+      return code.atomic("store", val, size);
+    }
+    if (op.k === "Swap") {
+      b.pushAll();
+      code.atomic("exchange", val, size);
+      return withSign();
+    }
+    if (op.k === "CompareExchange") {
+      bare(b.pushAll);
+      c.pushAll();
+      code.atomic("compareExchange", val, size);
+      return withSign();
+    }
+    const direct = ({ Add: "add", Sub: "sub", BitAnd: "and", BitOr: "or", BitXor: "xor" } as Record<string, AtomicOp>)[op[0].k];
+    if (direct) {
+      b.pushAll();
+      code.atomic(direct, val, size);
+      return withSign();
+    }
+    // Any other is worked out and put there if nothing came between, or else tried again.
+    const at = this.hold(), old = this.temp(val), changed = this.temp(val), found = this.temp(val);
+    const amounts = b.flat!.leaves.map((it) => this.temp(it));
+    b.pushAll();
+    this.setAll(amounts);
+    const amount = this.inLocals(b.ty, b.flat!, amounts);
+    at.push();
+    code.atomic("load", val, size);
+    withSign();
+    code.set(old);
+    code.open("loop");
+    this.binary(op[0], ty, this.inLocals(ty, program.flat(ty)!, [old]), amount);
+    code.set(changed);
+    at.push();
+    bare(() => code.get(old));
+    code.get(changed);
+    code.atomic("compareExchange", val, size);
+    withSign();
+    code.tee(found);
+    code.get(old);
+    code.op(`${val}.ne` as Op);
+    this.if(() => {
+      code.get(found);
+      code.set(old);
+      code.br(1);
+    });
+    code.op("end");
+    code.get(old);
   }
 
   /** Writes an array of copies. */
