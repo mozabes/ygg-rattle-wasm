@@ -79,7 +79,7 @@ function mentioned(node: any, all = new Set<number>()): Set<number> {
   return all;
 }
 
-const MOST_STATEMENTS = 24, MOST_IN_LOOP = 80, MOST_NESTED = 10, MOST_INLINED = 3000, MOST_ROOM = 128, MOST_DROPPED = 400_000;
+const MOST_STATEMENTS = 16, MOST_IN_LOOP = 80, MOST_NESTED = 10, MOST_INLINED = 3000, MOST_ROOM = 128, MOST_DROPPED = 400_000;
 const sizes = new WeakMap<Fn, number>();
 /** What usually takes no code, since a variable can stand for it. */
 const FREE = new Set(["Operand", "ChooseBits", "RoundingCast", "AddressOf", "Extract", "Construct", "VariantOf", "SizeOf", "AlignOf", "ConstValue", "IsSame", "StaticPointer"]);
