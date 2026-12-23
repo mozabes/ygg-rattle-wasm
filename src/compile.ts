@@ -6,7 +6,7 @@
 // An integer of 32 bits or fewer is an i32, extended by its own sign. `usize` and pointers are
 // i64, since Rattle resolves their size to 64 bits before it writes MIR.
 
-import { Emitter, further, type Address, type Value } from "./emit.ts";
+import { Emitter, further, type Address, type Kept, type Part, type Value } from "./emit.ts";
 import { TABLE, type Linker } from "./link.ts";
 import type { Fn, Node, Place, Ty } from "./mir.ts";
 import { OtherTable, Unsupported, unsupported, type Concrete, type Env } from "./types.ts";
@@ -81,7 +81,7 @@ function mentioned(node: any, all = new Set<number>()): Set<number> {
   return all;
 }
 
-const MOST_STATEMENTS = 24, MOST_IN_LOOP = 80, MOST_NESTED = 10, MOST_INLINED = 3000, MOST_ROOM = 128;
+const MOST_STATEMENTS = 24, MOST_IN_LOOP = 80, MOST_NESTED = 10, MOST_INLINED = 3000, MOST_ROOM = 128, MOST_DROPPED = 400_000;
 const sizes = new WeakMap<Fn, number>();
 /** How many statements a function has, or `Infinity` if its body can't be put in place of a call. */
 function sizeOf(fn: Fn): number {
@@ -101,6 +101,28 @@ function sizeOf(fn: Fn): number {
   return size;
 }
 
+/** Something needs the address of a variable that was kept in locals. */
+class NeedsAddress extends Error {
+  of: Kept;
+  constructor(of: Kept) {
+    super("a variable's address is needed");
+    this.of = of;
+  }
+}
+
+const returns = new WeakMap<Fn, number>();
+/** How many `Return`s a function has. */
+function returnsOf(fn: Fn): number {
+  const count = (node: any): number => {
+    if (Array.isArray(node)) return node.reduce((sum, it) => sum + count(it), 0);
+    if (!node || typeof node !== "object") return 0;
+    return node.k === "Return" ? 1 : Object.values(node).reduce((sum: number, it) => sum + count(it), 0);
+  };
+  let found = returns.get(fn);
+  if (found === undefined) returns.set(fn, (found = count(fn.body)));
+  return found;
+}
+
 type Home = { locals: number[] } | { address: Address };
 /** A function whose body stands in place of a call. */
 type Inlined = {
@@ -109,7 +131,11 @@ type Inlined = {
   depth: number;
   /** How many wasm labels are around the block that a `Return` leaves. */
   labels: number;
-  target: Home;
+  /** Where the result goes, or `null` while it may still be left where it is. */
+  target: Home | null;
+  fallback?: Home;
+  /** The result, if it stays where it is. */
+  result?: Value;
   /** The number that every `Return` so far gives, or `null` if they differ or it isn't known. */
   gives?: bigint | null;
   /** What is free again after it, for other inlined functions. */
@@ -146,6 +172,13 @@ export class FunctionCompiler extends Emitter {
    * variable, or parts of some. It is assigned before each use, so all of these are still the same there.
    */
   private standsFor = new Map<number, Value>();
+  /** The variables that turned out to need an address, by the calls and the statement that they are in. */
+  private inMemoryOnly = new Set<string>();
+  /** How many bytes of code were dropped to find those. A huge function stops trying at some point. */
+  private dropped = 0;
+  /** The calls that led here, of those that a body stands in place of. */
+  private path = "";
+  private numbers = new Map<Node | Node[], number>();
   /** In code that is copied for each witness, only the variables from here on belong to one copy. */
   private ownFrom = 0;
   private outPointer = -1;
@@ -323,6 +356,7 @@ export class FunctionCompiler extends Emitter {
       return value.flat && value.address ? null : value;
     };
     const word = (n: number | bigint) => this.constant(ty, BigInt(n));
+    const renamed = (value: Value | null) => value && { ...value, ty };
     switch (v.k) {
       case "Operand": return steady(v[0]);
       case "Extract": {
@@ -346,7 +380,8 @@ export class FunctionCompiler extends Emitter {
           else this.code.constant(flat.leaves[leaf], 0n);
         };
         const bits = (leaf: number) => (hasTag && !leaf ? BigInt(v[1]) : from[leaf] ? from[leaf][0].bits?.(from[leaf][1]) : 0n);
-        return { ty, flat, push, pushAll: () => flat.leaves.forEach((_, i) => push(i)), address: null, bits };
+        const points = (leaf: number) => from[leaf]?.[0].points?.(from[leaf][1]);
+        return { ty, flat, push, pushAll: () => flat.leaves.forEach((_, i) => push(i)), address: null, bits, points };
       }
       case "VariantOf": {
         const from = steady(v[0]);
@@ -354,6 +389,16 @@ export class FunctionCompiler extends Emitter {
         if (this.program.variantCount(from.ty) <= 1) return word(0);
         const tag = from.flat ? from.bits?.(0) : undefined;
         return tag === undefined ? null : word(tag);
+      }
+      // A NaN's bits, and whether there may be one, mean nothing in wasm.
+      case "ChooseBits": return renamed(steady(v[1]));
+      case "RoundingCast": {
+        const from = numberOf(this.concrete(v[1])), to = numberOf(this.concrete(v[2]));
+        return from.kind === "float" && to.kind === "float" && from.val === to.val ? renamed(steady(v[3])) : null;
+      }
+      case "AddressOf": {
+        const part = this.part(v[0]);
+        return part && this.pointer(ty, part);
       }
       case "SizeOf": return word(this.program.layout(this.concrete(v[0])).size);
       case "AlignOf": return word(this.program.layout(this.concrete(v[0])).align);
@@ -392,6 +437,113 @@ export class FunctionCompiler extends Emitter {
     if (o.k !== "Copy") return this.i32(Number(BigInt.asIntN(32, o[1])));
     this.operand(o);
     if (this.value(o).flat!.leaves[0] === "i64") this.code.op("i32.wrap_i64");
+  }
+
+  // ---- Variables that have an address in MIR, and are kept in locals
+
+  private pointer(ty: Concrete, part: Part): Value {
+    const push = () => {
+      throw new NeedsAddress(part.of);
+    };
+    return { ty, flat: this.program.flat(ty), push, pushAll: push, address: null, points: (leaf) => (leaf ? undefined : part) };
+  }
+  /** Which part of such a variable a place is, or `null` if it is in memory. */
+  private part(p: Place): Part | null {
+    if (p.pointer.k !== "Copy") return null;
+    let at = this.standsFor.get(p.pointer[0])?.points?.(0);
+    if (!at) return null;
+    const { program } = this;
+    const fail = (): never => {
+      throw new NeedsAddress(at!.of);
+    };
+    const field = (from: Part, variant: number, index: number): Part => {
+      const leaves = program.flat(from.ty)!.fields[variant]?.[index] ?? fail();
+      const part: Part = { of: from.of, ty: program.field(from.ty, variant, index).ty, locals: leaves.map((it) => from.locals[it]) };
+      if (from.ty.k === "array") part.within = { array: from, index };
+      return part;
+    };
+    /** The same place as another type: a first field, or a struct of only this. */
+    const as = (from: Part, ty: Concrete): Part => {
+      for (let it = from; ; it = field(it, 0, 0)) {
+        if (it.ty === ty) return it;
+        if (!["named", "array"].includes(it.ty.k) || program.variantCount(it.ty) !== 1 || it.ty.k === "array" && !it.ty.count) break;
+        if (it.ty.k === "named" && (!program.layout(it.ty).variants[0].length || program.field(it.ty, 0, 0).offset !== 0)) break;
+      }
+      let inner = ty;
+      while (inner !== from.ty) {
+        if (inner.k !== "named" || program.variantCount(inner) !== 1 || program.layout(inner).variants[0].length !== 1) return fail();
+        inner = program.field(inner, 0, 0).ty;
+      }
+      return { ...from, ty };
+    };
+    const move = (o: Node) => {
+      const known = this.known(this.value(o));
+      return known === null ? fail() : Number(BigInt.asIntN(64, known));
+    };
+    at = as(at, this.concrete(p.ty));
+    for (const step of p.projections) {
+      if (step.k === "Field") at = field(at, step[0], step[1]);
+      else if (step.k === "Element") {
+        const index = move(step[0]);
+        at = at.ty.k === "array" && index >= 0 && index < at.ty.count ? field(at, 0, index) : fail();
+      } else if (step.k === "Further") {
+        const by = move(step[0]);
+        if (!by) continue;
+        const { within }: Part = at;
+        const index: number = (within?.index ?? 0) + by;
+        at = within && within.array.ty.of === at.ty && index >= 0 && index < within.array.ty.count ? field(within.array, 0, index) : fail();
+      }
+    }
+    return at;
+  }
+  /** Compiles the body of a variable that has an address, with it in locals if nothing needs that. */
+  private inKept(s: Node): boolean | null {
+    const { program } = this;
+    let ty = this.concrete(s[1]);
+    if (ty.k === "uninit") ty = ty.of!;
+    const flat = program.flat(ty);
+    if (!this.numbers.has(s)) this.numbers.set(s, this.numbers.size);
+    const key = `${this.path}/${this.numbers.get(s)}`;
+    if (!flat || this.lane || s[0] < this.ownFrom || this.reassigned.has(s[0]) || this.dropped > MOST_DROPPED || this.inMemoryOnly.has(key)) return null;
+    const back = this.state(), from = this.code.bytes.length;
+    const kept: Kept = { key };
+    this.standsFor.set(s[0], this.pointer(this.typeOf(s[0]), { of: kept, ty, locals: flat.leaves.map((it) => this.homeLocal(it)) }));
+    try {
+      return this.body(s[2]);
+    } catch (error) {
+      if (!(error instanceof NeedsAddress) || error.of !== kept) throw error;
+      this.inMemoryOnly.add(key);
+      this.dropped += this.code.bytes.length - from;
+      back();
+      return null;
+    }
+  }
+  /** Gives a function that takes all back to how it is now. */
+  private state(): () => void {
+    const code = this.code.mark(), labels = this.labels.length, types = this.types.length, extra = this.extra.length;
+    const { env, termCount, opened, ownFrom, loops, isCold, inlinedStatements, frame, oldTop, frameSize, frameAlign } = this;
+    const homes = new Map(this.homes), standsFor = new Map(this.standsFor), scratch = new Map(this.scratch);
+    const storage = new Map([...this.storage].map(([node, slots]) => [node, new Map(slots)]));
+    const { i32, i64, f32, f64 } = this.spareLocals;
+    const spareLocals = { i32: [...i32], i64: [...i64], f32: [...f32], f64: [...f64] };
+    const spareSlots = [...this.spareSlots];
+    const own = this.inlined, gives = own?.gives, locals = own?.locals.length ?? 0, slots = own?.slots.length ?? 0;
+    const temps = this.temps();
+    return () => {
+      this.code.backTo(code);
+      this.labels.length = labels;
+      this.types.length = types;
+      this.extra.length = extra;
+      Object.assign(this, {
+        env, termCount, opened, ownFrom, loops, isCold, inlinedStatements, frame, oldTop, frameSize, frameAlign, homes, standsFor, scratch, storage, spareLocals, spareSlots,
+      });
+      if (own) {
+        own.gives = gives;
+        own.locals.length = locals;
+        own.slots.length = slots;
+      }
+      temps();
+    };
   }
 
   // ---- Places
@@ -511,6 +663,8 @@ export class FunctionCompiler extends Emitter {
 
   private statement(s: Node): boolean | void {
     const { code } = this;
+    // Code that is copied gets here again, and may find no such shortcut this time.
+    if (ASSIGNS.has(s.k)) this.standsFor.delete(s[0]);
     switch (s.k) {
       case "Assign": {
         if (!this.lane && s[0] >= this.ownFrom && !this.reassigned.has(s[0])) {
@@ -522,6 +676,13 @@ export class FunctionCompiler extends Emitter {
         return this.assign(s[0], (to) => this.rvalue(s[1], this.typeOf(s[0]), to), s[1]);
       }
       case "Store": {
+        const part = this.part(s[0]);
+        if (part) {
+          const value = this.value(s[1]);
+          if (value.ty !== part.ty) throw new NeedsAddress(part.of);
+          value.pushAll();
+          return this.setAll(part.locals);
+        }
         const { at } = this.placeAddress(s[0]);
         return this.put(this.value(s[1]), at);
       }
@@ -547,6 +708,8 @@ export class FunctionCompiler extends Emitter {
         return this.assign(s[0], (to) => this.give(this.inMemory(ty, at), to), null);
       }
       case "WithStorage": {
+        const leaves = this.inKept(s);
+        if (leaves !== null) return leaves;
         const ty = this.concrete(s[1]);
         if (!this.storage.has(s)) this.storage.set(s, new Map());
         const slots = this.storage.get(s)!;
@@ -588,7 +751,15 @@ export class FunctionCompiler extends Emitter {
       case "Return": {
         const value = this.value(s[0]);
         if (this.inlined) {
-          const { target, labels, gives } = this.inlined;
+          const { labels, gives } = this.inlined;
+          if (!this.inlined.target) {
+            if (this.isSteady(s[0]) && !(value.flat && value.address) && value.ty === this.concrete(this.fn.result)) {
+              this.inlined.result = value;
+              return code.br(this.labels.length - labels - 1);
+            }
+            this.inlined.target = this.inlined.fallback ?? (value.flat ? { locals: value.flat.leaves.map((it) => this.newLocal(it)) } : { address: this.newSlot(this.program.layout(value.ty).size, this.program.layout(value.ty).align) });
+          }
+          const { target } = this.inlined;
           const known = this.known(value);
           this.inlined.gives = gives === undefined || gives === known ? known : null;
           if ("address" in target) this.copy(target.address, value.address!, this.program.layout(value.ty).size);
@@ -818,13 +989,23 @@ export class FunctionCompiler extends Emitter {
     for (let it = outer; it; it = it.outer) if (it.id === id) return false;
 
     // All that belongs to the caller is found first, since afterward `home` is about the new body.
-    const { fn: ownFn, env, types, termCount, scratch, storage, homes, assigned, reassigned, standsFor, ownFrom } = this;
-    const saved = { fn: ownFn, env, types, termCount, scratch, storage, homes, assigned, reassigned, standsFor, ownFrom, inlined: outer, inlinedStatements: this.inlinedStatements };
-    const place = this.home(target), result = this.typeOf(target);
+    const { fn: ownFn, env, types, termCount, scratch, storage, homes, assigned, reassigned, standsFor, ownFrom, path } = this;
+    const saved = { path, fn: ownFn, env, types, termCount, scratch, storage, homes, assigned, reassigned, standsFor, ownFrom, inlined: outer, inlinedStatements: this.inlinedStatements };
+    const result = this.typeOf(target);
+    // With one `Return`, the result can stay where it is, if nothing that it is made of changes later.
+    const canStay = target >= ownFrom && !reassigned.has(target) && returnsOf(fn) === 1 && args.every((it) => this.isSteady(it));
+    const place = canStay ? null : this.home(target);
     const given = args.map((it) => this.value(it));
     const from = code.mark(), labels = this.labels.length;
-    const inlined: Inlined = { id, outer, depth: (outer?.depth ?? 0) + 1, labels, target: place, locals: [], slots: [] };
+    const inlined: Inlined = { id, outer, depth: (outer?.depth ?? 0) + 1, labels, target: place, fallback: homes.get(target), locals: [], slots: [] };
     const release = () => {
+      const { result } = inlined;
+      if (result && !(result.flat && result.flat.leaves.every((_, i) => result.bits?.(i) !== undefined))) {
+        // What the result is made of is needed for as long as it is.
+        outer?.locals.push(...inlined.locals);
+        outer?.slots.push(...inlined.slots);
+        return;
+      }
       for (const [type, local] of inlined.locals) this.spareLocals[type].push(local);
       this.spareSlots.push(...inlined.slots);
     };
@@ -833,6 +1014,8 @@ export class FunctionCompiler extends Emitter {
       termCount: fn.generics.parameterCount + fn.generics.terms.length,
       scratch: new Map(), storage: new Map(), homes: new Map(), assigned: new Set(), reassigned: new Set(), standsFor: new Map(), ownFrom: 0, inlined, inlinedStatements: this.inlinedStatements + size,
     });
+    if (!this.numbers.has(args)) this.numbers.set(args, this.numbers.size);
+    this.path = `${path}/${this.numbers.get(args)}`;
     try {
       this.findAssigned(fn.body);
       given.forEach((value, i) => {
@@ -846,6 +1029,14 @@ export class FunctionCompiler extends Emitter {
         } else this.copy(this.homeAddress(i), value.address!, program.layout(value.ty).size);
       });
       this.nested("block", false, () => this.body(fn.body));
+      if (inlined.result) {
+        if (fn.body[0].k === "Return") code.backTo(from);
+        else saved.inlinedStatements = this.inlinedStatements;
+        if (inlined.result.ty === result) standsFor.set(target, inlined.result);
+        else unsupported("a result of another type");
+        return true;
+      }
+      if (canStay && inlined.target) homes.set(target, inlined.target);
       if (typeof inlined.gives === "bigint" && target >= ownFrom && !reassigned.has(target)) {
         // The body may do more than that, unless it is only a `Return`.
         if (fn.body[0].k === "Return") code.backTo(from);
@@ -956,11 +1147,15 @@ export class FunctionCompiler extends Emitter {
         return value.flat ? value.push(0) : this.loadVariant(value.ty, value.address!);
       }
       case "Load": {
+        const part = this.part(v[0]);
+        if (part) return part.locals.forEach((it) => code.get(it));
         const { ty: own, at } = this.placeAddress(v[0]);
         return this.give(this.inMemory(own, at), to);
       }
       case "AddressOf": return void this.place(v[0], "i64");
       case "VariantAt": {
+        const part = this.part(v[0]);
+        if (part) return program.variantCount(part.ty) <= 1 ? this.i32(0) : code.get(part.locals[0]);
         const { ty: own, at } = this.placeAddress(v[0]);
         return program.variantCount(own) <= 1 ? this.i32(0) : this.loadVariant(own, at);
       }

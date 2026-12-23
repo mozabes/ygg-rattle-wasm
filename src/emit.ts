@@ -17,7 +17,18 @@ export type Value = {
   address: Address | null;
   /** A leaf's bits, if they are known here. */
   bits?: (leaf: number) => bigint | undefined;
+  /** What a leaf points to, if that is kept in locals. Such a leaf can't be pushed. */
+  points?: (leaf: number) => Part | undefined;
 };
+/** A part of a variable that is kept in locals although MIR gives it an address. */
+export type Part = {
+  of: Kept;
+  ty: Concrete;
+  locals: number[];
+  /** The array that this is an element of. */
+  within?: { array: Part; index: number };
+};
+export type Kept = { key: string };
 
 export const further = (at: Address, by: number): Address => ({ push: at.push, offset: at.offset + by });
 
@@ -55,6 +66,16 @@ export class Emitter {
     } finally {
       for (const [type, local] of this.taken.splice(from)) this.free[type].push(local);
     }
+  }
+
+  /** Gives a function that takes the locals of `temp` back to how they are now. */
+  protected temps(): () => void {
+    const { i32, i64, f32, f64 } = this.free;
+    const free = { i32: [...i32], i64: [...i64], f32: [...f32], f64: [...f64] }, taken = [...this.taken];
+    return () => {
+      this.free = free;
+      this.taken = taken;
+    };
   }
 
   if(then: () => void, otherwise?: () => void) {
@@ -106,8 +127,8 @@ export class Emitter {
     if (!value.flat) return this.inMemory(ty, further(value.address!, offset));
     const leaves = value.flat.fields[variant][index] ?? [];
     const push = (i: number) => value.push(leaves[i]);
-    const { bits } = value;
-    return { ty, flat: this.program.flat(ty), push, pushAll: () => leaves.forEach((_, i) => push(i)), address: null, bits: bits && ((i) => bits(leaves[i])) };
+    const { bits, points } = value;
+    return { ty, flat: this.program.flat(ty), push, pushAll: () => leaves.forEach((_, i) => push(i)), address: null, bits: bits && ((i) => bits(leaves[i])), points: points && ((i) => points(leaves[i])) };
   }
   /** Puts a value in memory. */
   put(value: Value, to: Address) {
