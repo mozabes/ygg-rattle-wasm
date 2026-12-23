@@ -9,6 +9,7 @@
 import { Emitter, further, type Address, type Kept, type Part, type Value } from "./emit.ts";
 import { TABLE, type Linker } from "./link.ts";
 import type { Fn, Node, Place, Ty } from "./mir.ts";
+import { ASSIGNS, splitVariables } from "./split.ts";
 import { OtherTable, Unsupported, unsupported, type Concrete, type Env } from "./types.ts";
 import type { FunctionType, Op, ValType } from "./wasm.ts";
 
@@ -31,9 +32,6 @@ function numberOf(ty: Concrete): Number_ {
   }
   return int(Number(ty.scalar.slice(1)), ty.scalar[0] === "I");
 }
-
-/** The statements whose first field is the local that they assign. */
-const ASSIGNS = new Set(["Assign", "Vector", "Bulk", "Call", "ReadConstant", "WithStorage"]);
 
 /** Whether a local appears anywhere in this part of the MIR. */
 function mentions(node: any, local: number): boolean {
@@ -83,14 +81,18 @@ function mentioned(node: any, all = new Set<number>()): Set<number> {
 
 const MOST_STATEMENTS = 24, MOST_IN_LOOP = 80, MOST_NESTED = 10, MOST_INLINED = 3000, MOST_ROOM = 128, MOST_DROPPED = 400_000;
 const sizes = new WeakMap<Fn, number>();
-/** How many statements a function has, or `Infinity` if its body can't be put in place of a call. */
+/** What usually takes no code, since a variable can stand for it. */
+const FREE = new Set(["Operand", "ChooseBits", "RoundingCast", "AddressOf", "Extract", "Construct", "VariantOf", "SizeOf", "AlignOf", "ConstValue", "IsSame", "StaticPointer"]);
+/** How many statements of a function take code, or `Infinity` if its body can't be put in place of a call. */
 function sizeOf(fn: Fn): number {
   const count = (body: Node[]): number => body.reduce((sum, s) => {
     switch (s.k) {
       case "WithWitness": case "Label": return Infinity;
       case "Loop": return sum + 1 + count(s[0]);
       case "Block": return sum + count(s[0]);
-      case "WithStorage": return sum + 1 + count(s[2]);
+      case "WithStorage": return sum + count(s[2]);
+      case "Assign": return sum + (FREE.has(s[1].k) ? 0 : 1);
+      case "ReadConstant": return sum;
       case "Cond": return sum + 1 + count(s[1]) + count(s[2]);
       case "Switch": return sum + 1 + s[1].reduce((n: number, it: any) => n + count(it.body), count(s[2]));
     }
@@ -174,6 +176,7 @@ export class FunctionCompiler extends Emitter {
   private standsFor = new Map<number, Value>();
   /** The variables that turned out to need an address, by the calls and the statement that they are in. */
   private inMemoryOnly = new Set<string>();
+  private numberOf: (local: number) => number | undefined = (local) => local;
   /** How many bytes of code were dropped to find those. A huge function stops trying at some point. */
   private dropped = 0;
   /** The calls that led here, of those that a body stands in place of. */
@@ -193,6 +196,7 @@ export class FunctionCompiler extends Emitter {
 
   constructor(link: Linker, fn: Fn, args: Concrete[]) {
     super(link);
+    splitVariables(fn);
     this.fn = fn;
     this.env = link.program.env(fn.generics.terms, args);
     this.types = [...fn.parameters, ...fn.variables];
@@ -226,7 +230,17 @@ export class FunctionCompiler extends Emitter {
     // A body always leaves by a `Return`, so this is never reached.
     code.op("unreachable");
     code.op("end");
-    return { locals: this.extra, code: () => [...this.prologue(), ...code.finish()] };
+    const read = code.read();
+    if (this.frame >= 0) read.add(this.frame).add(this.oldTop);
+    // The numbers are given out now, since many locals turned out not to be needed.
+    const locals: ValType[] = [], numbers = new Map<number, number>();
+    for (const type of ["i32", "i64", "f32", "f64"] as const) {
+      this.extra.forEach((it, i) => {
+        if (it === type && read.has(this.parameterCount + i)) numbers.set(this.parameterCount + i, this.parameterCount + locals.push(type) - 1);
+      });
+    }
+    this.numberOf = (local) => (local < this.parameterCount ? local : numbers.get(local));
+    return { locals, code: () => [...this.prologue(), ...code.finish(this.numberOf)] };
   }
   private args(): Concrete[] {
     return Array.from({ length: this.fn.generics.parameterCount }, (_, i) => this.env.get(i));
@@ -282,7 +296,7 @@ export class FunctionCompiler extends Emitter {
     at.code.op("i32.and");
     at.code.tee(this.frame);
     at.code.global("set", SP);
-    return at.code.finish();
+    return at.code.finish(this.numberOf);
   }
 
   // ---- Locals and operands
@@ -597,9 +611,9 @@ export class FunctionCompiler extends Emitter {
     const isPlain = p.projections.every((it) => it.k === "Field" || it.k === "Unaligned" || it[0].k !== "Copy");
     if (isPlain) {
       // Pushing it again costs nothing, so it needs no local.
-      const from = this.code.bytes.length;
+      const from = this.code.mark();
       const { ty, offset } = this.place(p, "i32");
-      this.code.bytes.length = from;
+      this.code.backTo(from);
       return { ty, at: { push: () => void this.place(p, "i32"), offset } };
     }
     const { ty, offset } = this.place(p, "i32");
@@ -777,7 +791,7 @@ export class FunctionCompiler extends Emitter {
           const at = new Emitter(this.link);
           at.code.get(this.oldTop);
           at.code.global("set", SP);
-          return at.code.finish();
+          return at.code.finish(this.numberOf);
         });
         return code.op("return");
       }
@@ -983,6 +997,7 @@ export class FunctionCompiler extends Emitter {
     const { code, program } = this;
     const fn = program.functions.get(id)?.get();
     const size = fn ? sizeOf(fn) : Infinity;
+    if (fn) splitVariables(fn);
     const { inlined: outer, loops } = this;
     if (!fn || this.isCold || size > (this.loops ? MOST_IN_LOOP : MOST_STATEMENTS) || this.lane || this.inlinedStatements + size > MOST_INLINED) return false;
     if ((outer?.depth ?? 0) >= MOST_NESTED) return false;

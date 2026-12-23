@@ -73,6 +73,8 @@ export class Code {
   bytes: number[] = [];
   /** Bytes that aren't known until the whole module is. */
   private later: { at: number; make: () => number[] }[] = [];
+  /** Where a local is used. Its number comes after the operation, and may take more bytes in the end. */
+  private locals: number[] = [];
 
   op(name: Op) {
     this.bytes.push(OPS[name]);
@@ -99,13 +101,21 @@ export class Code {
     this.bytes.push(0x11, ...unsigned(type), 0);
   }
   get(local: number) {
-    this.bytes.push(OPS["local.get"], ...unsigned(local));
+    this.local("local.get", local);
   }
   set(local: number) {
-    this.bytes.push(OPS["local.set"], ...unsigned(local));
+    this.local("local.set", local);
   }
   tee(local: number) {
-    this.bytes.push(OPS["local.tee"], ...unsigned(local));
+    this.local("local.tee", local);
+  }
+  private local(op: "local.get" | "local.set" | "local.tee", local: number) {
+    this.locals.push(this.bytes.length);
+    this.bytes.push(OPS[op], local);
+  }
+  /** The locals that are read. */
+  read(): Set<number> {
+    return new Set(this.locals.filter((at) => this.bytes[at] === OPS["local.get"]).map((at) => this.bytes[at + 1]));
   }
   global(what: "get" | "set", index: number) {
     this.bytes.push(OPS[`global.${what}`], ...unsigned(index));
@@ -144,22 +154,33 @@ export class Code {
     }
   }
   mark() {
-    return { bytes: this.bytes.length, later: this.later.length };
+    return { bytes: this.bytes.length, later: this.later.length, locals: this.locals.length };
   }
   /** Drops what came after a mark. */
-  backTo(mark: { bytes: number; later: number }) {
+  backTo(mark: { bytes: number; later: number; locals: number }) {
     this.bytes.length = mark.bytes;
     this.later.length = mark.later;
+    this.locals.length = mark.locals;
   }
-  finish(): number[] {
+  /** `numberOf` gives a local its last number, or `undefined` if nothing reads it, so that it isn't set. */
+  finish(numberOf: (local: number) => number | undefined = (local) => local): number[] {
     const out: number[] = [];
-    let from = 0;
-    for (const { at, make } of this.later) {
-      for (; from < at; from++) out.push(this.bytes[from]);
-      out.push(...make());
+    let from = 0, nextLater = 0, nextLocal = 0;
+    const { later, locals, bytes } = this;
+    for (;;) {
+      const made = later[nextLater]?.at ?? Infinity, local = locals[nextLocal] ?? Infinity;
+      const to = Math.min(made, local, bytes.length);
+      for (; from < to; from++) out.push(bytes[from]);
+      if (made <= local && made < Infinity) {
+        for (const it of later[nextLater++].make()) out.push(it);
+      } else if (local < Infinity) {
+        const op = bytes[local], number = numberOf(bytes[local + 1]);
+        if (number !== undefined) out.push(op, ...unsigned(number));
+        else if (op === OPS["local.set"]) out.push(OPS.drop);
+        from = local + 2;
+        nextLocal++;
+      } else return out;
     }
-    for (; from < this.bytes.length; from++) out.push(this.bytes[from]);
-    return out;
   }
 }
 
