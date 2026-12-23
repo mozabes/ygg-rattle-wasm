@@ -69,6 +69,18 @@ checked again. The first run takes about half a minute, and later ones a second 
 - **JS sees a `u32` as signed.** Use `>>> 0`.
 - **MIR's format isn't stable.** The reader follows Rattle's initial release (3237c14).
 
+## What it optimizes
+
+- **Values:** a variable that is set once stands for its value, so copies and constants take no code.
+  Branches that a constant decides are left out.
+- **Memory:** a variable that needs an address in MIR stays in locals if nothing really takes it.
+- **Calls:** small functions are pasted in place of a call, and larger ones inside loops.
+- **Size:** `tidy.ts` keeps values on wasm's stack, lets locals share a place, and drops blocks and jumps
+  that do nothing. On the ygg-animation player it cuts the gzipped file from 1.7 MB to 0.6 MB.
+
+`wasm-opt -O3` no longer makes the player clearly faster, though it still makes it smaller.
+No SIMD is made by itself.
+
 ## Layout
 
 | File | What it does |
@@ -77,7 +89,9 @@ checked again. The first run takes about half a minute, and later ones a second 
 | `src/print.ts` | Prints MIR |
 | `src/types.ts` | Types and their layouts, and which code a trait's method is |
 | `src/compile.ts` | One function's MIR to wasm |
+| `src/split.ts` | Gives each separate use of a variable a variable of its own |
 | `src/emit.ts` | Loads, stores and temporary locals |
+| `src/tidy.ts` | The last step over each function: less code, and fewer locals |
 | `src/link.ts` | The whole module: which functions, statics, tables, imports and exports |
 | `src/wasm.ts` | Writes wasm's binary format |
 | `src/rattle.ts` | Runs the Rattle compiler |

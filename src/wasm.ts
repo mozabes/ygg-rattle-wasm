@@ -1,5 +1,7 @@
 // The parts of wasm's binary format that the compiler writes.
 
+import { tidy } from "./tidy.ts";
+
 export type ValType = "i32" | "i64" | "f32" | "f64";
 const VAL: Record<ValType, number> = { i32: 0x7f, i64: 0x7e, f32: 0x7d, f64: 0x7c };
 
@@ -113,10 +115,6 @@ export class Code {
     this.locals.push(this.bytes.length);
     this.bytes.push(OPS[op], local);
   }
-  /** The locals that are read. */
-  read(): Set<number> {
-    return new Set(this.locals.filter((at) => this.bytes[at] === OPS["local.get"]).map((at) => this.bytes[at + 1]));
-  }
   global(what: "get" | "set", index: number) {
     this.bytes.push(OPS[`global.${what}`], ...unsigned(index));
   }
@@ -162,8 +160,7 @@ export class Code {
     this.later.length = mark.later;
     this.locals.length = mark.locals;
   }
-  /** `numberOf` gives a local its last number, or `undefined` if nothing reads it, so that it isn't set. */
-  finish(numberOf: (local: number) => number | undefined = (local) => local): number[] {
+  finish(): number[] {
     const out: number[] = [];
     let from = 0, nextLater = 0, nextLocal = 0;
     const { later, locals, bytes } = this;
@@ -174,9 +171,7 @@ export class Code {
       if (made <= local && made < Infinity) {
         for (const it of later[nextLater++].make()) out.push(it);
       } else if (local < Infinity) {
-        const op = bytes[local], number = numberOf(bytes[local + 1]);
-        if (number !== undefined) out.push(op, ...unsigned(number));
-        else if (op === OPS["local.set"]) out.push(OPS.drop);
+        out.push(bytes[local], ...unsigned(bytes[local + 1]));
         from = local + 2;
         nextLocal++;
       } else return out;
@@ -238,7 +233,8 @@ export const typeKey = (t: FunctionType) => `${t.parameters}>${t.results}`;
 const PAGE = 65536;
 
 export function writeModule(module: Module): Uint8Array {
-  const { imports, functions } = module;
+  const { imports } = module, all = [...imports, ...module.functions];
+  const functions = module.functions.map((it) => ({ ...it, ...tidy(it.code, it, it.locals, { types: module.types, ofFunction: (i) => all[i] }) }));
   const typeIndex = new Map(module.types.map((t, i) => [typeKey(t), i]));
   const typeOf = (t: FunctionType) => {
     const found = typeIndex.get(typeKey(t));

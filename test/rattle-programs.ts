@@ -7,7 +7,8 @@ import { join, relative, resolve } from "node:path";
 
 const ROOT = join(import.meta.dirname, "..");
 const HOME = resolve(process.env.RATTLE_HOME ?? join(ROOT, "../rattle/rattle"));
-const LIMIT = 30_000;
+// The largest takes 13 seconds alone, and several times that beside others.
+const LIMIT = 60_000;
 
 type Program = { name: string; path: string; source: string; status: number; output: Buffer; input: string | null };
 type Result = { status: number | null; output: string; errors: string; missing: string[]; lacks: string[] };

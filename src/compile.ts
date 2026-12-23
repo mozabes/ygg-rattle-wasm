@@ -150,8 +150,6 @@ type Inlined = {
   result?: Value;
   /** The number that every `Return` so far gives, or `null` if they differ or it isn't known. */
   gives?: bigint | null;
-  /** What is free again after it, for other inlined functions. */
-  locals: [ValType, number][];
   slots: { at: Address; size: number; align: number }[];
 };
 
@@ -174,7 +172,6 @@ export class FunctionCompiler extends Emitter {
   private loops = 0;
   /** Whether this point only leads to an abort. */
   private isCold = false;
-  private spareLocals: Record<ValType, number[]> = { i32: [], i64: [], f32: [], f64: [] };
   private spareSlots: Inlined["slots"] = [];
   /** The variables that something assigns, and those that more than one statement does. */
   private assigned = new Set<number>();
@@ -186,7 +183,6 @@ export class FunctionCompiler extends Emitter {
   private standsFor = new Map<number, Value>();
   /** The variables that turned out to need an address, by the calls and the statement that they are in. */
   private inMemoryOnly = new Set<string>();
-  private numberOf: (local: number) => number | undefined = (local) => local;
   /** How many bytes of code were dropped to find those. A huge function stops trying at some point. */
   private dropped = 0;
   /** The calls that led here, of those that a body stands in place of. */
@@ -240,17 +236,7 @@ export class FunctionCompiler extends Emitter {
     // A body always leaves by a `Return`, so this is never reached.
     code.op("unreachable");
     code.op("end");
-    const read = code.read();
-    if (this.frame >= 0) read.add(this.frame).add(this.oldTop);
-    // The numbers are given out now, since many locals turned out not to be needed.
-    const locals: ValType[] = [], numbers = new Map<number, number>();
-    for (const type of ["i32", "i64", "f32", "f64"] as const) {
-      this.extra.forEach((it, i) => {
-        if (it === type && read.has(this.parameterCount + i)) numbers.set(this.parameterCount + i, this.parameterCount + locals.push(type) - 1);
-      });
-    }
-    this.numberOf = (local) => (local < this.parameterCount ? local : numbers.get(local));
-    return { locals, code: () => [...this.prologue(), ...code.finish(this.numberOf)] };
+    return { locals: this.extra, code: () => [...this.prologue(), ...code.finish()] };
   }
   private args(): Concrete[] {
     return Array.from({ length: this.fn.generics.parameterCount }, (_, i) => this.env.get(i));
@@ -306,7 +292,7 @@ export class FunctionCompiler extends Emitter {
     at.code.op("i32.and");
     at.code.tee(this.frame);
     at.code.global("set", SP);
-    return at.code.finish(this.numberOf);
+    return at.code.finish();
   }
 
   // ---- Locals and operands
@@ -316,16 +302,10 @@ export class FunctionCompiler extends Emitter {
     if (!home) {
       const ty = this.typeOf(local);
       const flat = this.program.flat(ty);
-      home = flat ? { locals: flat.leaves.map((it) => this.homeLocal(it)) } : { address: this.slotFor(ty) };
+      home = flat ? { locals: flat.leaves.map((it) => this.newLocal(it)) } : { address: this.slotFor(ty) };
       this.homes.set(local, home);
     }
     return home;
-  }
-  private homeLocal(type: ValType): number {
-    if (!this.inlined) return this.newLocal(type);
-    const local = this.spareLocals[type].pop() ?? this.newLocal(type);
-    this.inlined.locals.push([type, local]);
-    return local;
   }
   private homeAddress(local: number): Address {
     return (this.home(local) as { address: Address }).address;
@@ -531,7 +511,7 @@ export class FunctionCompiler extends Emitter {
     if (!flat || this.lane || s[0] < this.ownFrom || this.reassigned.has(s[0]) || this.dropped > MOST_DROPPED || this.inMemoryOnly.has(key)) return null;
     const back = this.state(), from = this.code.bytes.length;
     const kept: Kept = { key };
-    this.standsFor.set(s[0], this.pointer(this.typeOf(s[0]), { of: kept, ty, locals: flat.leaves.map((it) => this.homeLocal(it)) }));
+    this.standsFor.set(s[0], this.pointer(this.typeOf(s[0]), { of: kept, ty, locals: flat.leaves.map((it) => this.newLocal(it)) }));
     try {
       return this.body(s[2]);
     } catch (error) {
@@ -548,10 +528,8 @@ export class FunctionCompiler extends Emitter {
     const { env, termCount, opened, ownFrom, loops, isCold, inlinedStatements, frame, oldTop, frameSize, frameAlign } = this;
     const homes = new Map(this.homes), standsFor = new Map(this.standsFor), scratch = new Map(this.scratch);
     const storage = new Map([...this.storage].map(([node, slots]) => [node, new Map(slots)]));
-    const { i32, i64, f32, f64 } = this.spareLocals;
-    const spareLocals = { i32: [...i32], i64: [...i64], f32: [...f32], f64: [...f64] };
     const spareSlots = [...this.spareSlots];
-    const own = this.inlined, gives = own?.gives, locals = own?.locals.length ?? 0, slots = own?.slots.length ?? 0;
+    const own = this.inlined, gives = own?.gives, slots = own?.slots.length ?? 0;
     const temps = this.temps();
     return () => {
       this.code.backTo(code);
@@ -559,11 +537,10 @@ export class FunctionCompiler extends Emitter {
       this.types.length = types;
       this.extra.length = extra;
       Object.assign(this, {
-        env, termCount, opened, ownFrom, loops, isCold, inlinedStatements, frame, oldTop, frameSize, frameAlign, homes, standsFor, scratch, storage, spareLocals, spareSlots,
+        env, termCount, opened, ownFrom, loops, isCold, inlinedStatements, frame, oldTop, frameSize, frameAlign, homes, standsFor, scratch, storage, spareSlots,
       });
       if (own) {
         own.gives = gives;
-        own.locals.length = locals;
         own.slots.length = slots;
       }
       temps();
@@ -803,7 +780,7 @@ export class FunctionCompiler extends Emitter {
           const at = new Emitter(this.link);
           at.code.get(this.oldTop);
           at.code.global("set", SP);
-          return at.code.finish(this.numberOf);
+          return at.code.finish();
         });
         return code.op("return");
       }
@@ -1041,16 +1018,14 @@ export class FunctionCompiler extends Emitter {
     const place = canStay ? null : this.home(target);
     const given = args.map((it) => this.value(it));
     const from = code.mark(), labels = this.labels.length;
-    const inlined: Inlined = { id, outer, depth: (outer?.depth ?? 0) + 1, labels, target: place, fallback: homes.get(target), isStraight: isStraight(fn), locals: [], slots: [] };
+    const inlined: Inlined = { id, outer, depth: (outer?.depth ?? 0) + 1, labels, target: place, fallback: homes.get(target), isStraight: isStraight(fn), slots: [] };
     const release = () => {
       const { result } = inlined;
       if (result && !(result.flat && result.flat.leaves.every((_, i) => result.bits?.(i) !== undefined))) {
         // What the result is made of is needed for as long as it is.
-        outer?.locals.push(...inlined.locals);
         outer?.slots.push(...inlined.slots);
         return;
       }
-      for (const [type, local] of inlined.locals) this.spareLocals[type].push(local);
       this.spareSlots.push(...inlined.slots);
     };
     Object.assign(this, {
