@@ -82,6 +82,8 @@ export function gpuImports(gpu, memory) {
     device.queue.copyExternalImageToTexture({ source }, { texture, premultipliedAlpha: true }, [width, height]);
     return keepTexture(texture);
   };
+  /** The same for a texture of this device. The program destroys it when it is done with it. */
+  gpu.takeTexture = keepTexture;
 
   return {
     js_log: (at, size) => console.log(text(at, size)),
